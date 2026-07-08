@@ -35,9 +35,6 @@ dependencies = [
 
     # 飞书 SDK
     "lark-oapi>=1.0",
-
-    # 搜索工具
-    "tavily-python>=0.5",
 ]
 
 [project.optional-dependencies]

@@ -14,63 +14,32 @@ from config import settings
 from packages.schemas.document import Document
 from packages.tooling.officecli.docx import (  # noqa: F401
     add_docx,
-    batch_docx,
-    clear_docx,
     create_docx,
     get_docx,
-    move_docx,
     query_docx,
-    raw_docx,
-    raw_set_docx,
     remove_docx,
-    replace_docx,
     set_docx,
-    swap_docx,
-    validate_docx,
     view_docx,
 )
 from packages.tooling.officecli.pptx import (  # noqa: F401
     add_pptx,
-    add_pptx_slide_with_layout,
-    batch_pptx,
-    clear_pptx,
     create_pptx,
     get_pptx,
     merge_document,
-    move_pptx,
     office_help,
     query_pptx,
-    raw_pptx,
-    raw_set_pptx,
     remove_pptx,
-    replace_pptx,
     set_pptx,
-    swap_pptx,
-    validate_pptx,
     view_pptx,
 )
 from packages.tooling.officecli.schemas import OFFICECLI_SCHEMAS
-from packages.tooling.officecli.session import (  # noqa: F401
-    office_close,
-    office_open,
-    office_save,
-)
 from packages.tooling.officecli.xlsx import (  # noqa: F401
     add_xlsx,
-    batch_xlsx,
-    clear_xlsx,
     create_xlsx,
     get_xlsx,
-    import_xlsx,
-    move_xlsx,
     query_xlsx,
-    raw_set_xlsx,
-    raw_xlsx,
     remove_xlsx,
-    replace_xlsx,
     set_xlsx,
-    swap_xlsx,
-    validate_xlsx,
     view_xlsx,
 )
 
@@ -424,192 +393,6 @@ def web_search(query: str, max_results: int = 5) -> dict:
         return {"error": f"搜索失败: {e}"}
 
 
-generate_image_schema = {
-    "type": "function",
-    "function": {
-        "name": "generate_image",
-        "description": (
-            "根据文字描述生成图片。当用户要求生成图片、创建图像、绘制插图时使用。"
-            "使用 Agnes 视觉模型，支持文生图功能。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "prompt": {
-                    "type": "string",
-                    "description": "图片描述，用英文描述效果更佳",
-                },
-                "width": {
-                    "type": "integer",
-                    "description": "图片宽度（像素），默认 1024",
-                },
-                "height": {
-                    "type": "integer",
-                    "description": "图片高度（像素），默认 1024",
-                },
-                "filename": {
-                    "type": "string",
-                    "description": "可选，自定义文件名，不需要带扩展名",
-                },
-            },
-            "required": ["prompt"],
-        },
-    },
-}
-
-analyze_image_schema = {
-    "type": "function",
-    "function": {
-        "name": "analyze_image",
-        "description": (
-            "分析图片内容，提取图片中的文字、物体、场景等信息。"
-            "当用户上传图片并要求分析、识别、提取信息时使用。"
-            "使用 Agnes 视觉模型，支持多模态理解能力。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "image_path": {
-                    "type": "string",
-                    "description": "图片文件路径",
-                },
-                "prompt": {
-                    "type": "string",
-                    "description": "可选，分析提示，例如 '这张图片中有什么？' 或 '提取图片中的文字'",
-                },
-            },
-            "required": ["image_path"],
-        },
-    },
-}
-
-
-def generate_image(
-    prompt: str,
-    width: int = 1024,
-    height: int = 1024,
-    filename: str | None = None,
-) -> dict:
-    """使用 Agnes 模型生成图片"""
-    api_key = settings.agnes_api_key
-    base_url = settings.agnes_base_url
-    model = settings.agnes_image_model
-
-    if not api_key:
-        return {"error": "未配置 AGNES_API_KEY，无法使用图片生成功能"}
-
-    try:
-        from openai import OpenAI
-
-        client = OpenAI(api_key=api_key, base_url=base_url, timeout=120)
-
-        response = client.images.generate(
-            model=model,
-            prompt=prompt,
-            size=f"{width}x{height}",
-            n=1,
-        )
-
-        if not response.data:
-            return {"error": "图片生成失败：未返回数据"}
-
-        image_url = response.data[0].url
-        if not image_url:
-            return {"error": "图片生成失败：未返回图片 URL"}
-
-        # 下载图片并保存
-        import httpx
-        import time
-
-        output_dir = settings.output_dir
-        output_dir.mkdir(parents=True, exist_ok=True)
-
-        safe_name = _safe_filename(filename or f"image_{int(time.time())}")
-        output_path = output_dir / f"{safe_name}.png"
-
-        with httpx.Client() as http_client:
-            img_response = http_client.get(image_url, timeout=60)
-            img_response.raise_for_status()
-            output_path.write_bytes(img_response.content)
-
-        return {
-            "prompt": prompt,
-            "size": f"{width}x{height}",
-            "file_path": str(output_path),
-            "url": image_url,
-            "message": f"图片已生成并保存为 {output_path.name}",
-        }
-    except Exception as e:
-        return {"error": f"图片生成失败: {e}"}
-
-
-def analyze_image(image_path: str, prompt: str = "描述这张图片的内容") -> dict:
-    """使用 Agnes 视觉模型分析图片内容"""
-    api_key = settings.agnes_api_key
-    base_url = settings.agnes_base_url
-    model = settings.agnes_vision_model
-
-    if not api_key:
-        return {"error": "未配置 AGNES_API_KEY，无法使用图片分析功能"}
-
-    import base64
-    from pathlib import Path
-
-    image_file = Path(image_path)
-    if not image_file.exists():
-        return {"error": f"图片文件不存在: {image_path}"}
-
-    try:
-        # 读取图片并转换为 base64
-        with open(image_file, "rb") as f:
-            image_data = base64.b64encode(f.read()).decode("utf-8")
-
-        # 确定图片 MIME 类型
-        suffix = image_file.suffix.lower()
-        mime_type = {
-            ".png": "image/png",
-            ".jpg": "image/jpeg",
-            ".jpeg": "image/jpeg",
-            ".gif": "image/gif",
-            ".webp": "image/webp",
-        }.get(suffix, "image/png")
-
-        from openai import OpenAI
-
-        client = OpenAI(api_key=api_key, base_url=base_url, timeout=120)
-
-        response = client.chat.completions.create(
-            model=model,
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {
-                            "type": "image_url",
-                            "image_url": {
-                                "url": f"data:{mime_type};base64,{image_data}",
-                            },
-                        },
-                    ],
-                }
-            ],
-        )
-
-        if not response.choices:
-            return {"error": "图片分析失败：未返回结果"}
-
-        analysis = response.choices[0].message.content
-        return {
-            "image_path": image_path,
-            "prompt": prompt,
-            "analysis": analysis,
-            "message": "图片分析完成",
-        }
-    except Exception as e:
-        return {"error": f"图片分析失败: {e}"}
-
-
 BUILTIN_TOOLS = [
     list_contents_schema,
     read_content_schema,
@@ -617,8 +400,6 @@ BUILTIN_TOOLS = [
     edit_content_schema,
     save_content_schema,
     web_search_schema,
-    generate_image_schema,
-    analyze_image_schema,
 ] + OFFICECLI_SCHEMAS
 
 
@@ -629,13 +410,9 @@ BUILTIN_TOOL_FUNCS = {
     "edit_content": edit_content,
     "save_content": save_content,
     "web_search": web_search,
-    "generate_image": generate_image,
-    "analyze_image": analyze_image,
-    # 基础工具
     "create_docx": create_docx,
     "create_xlsx": create_xlsx,
     "create_pptx": create_pptx,
-    "add_pptx_slide_with_layout": add_pptx_slide_with_layout,
     "view_docx": view_docx,
     "view_xlsx": view_xlsx,
     "view_pptx": view_pptx,
@@ -656,41 +433,6 @@ BUILTIN_TOOL_FUNCS = {
     "remove_pptx": remove_pptx,
     "merge_document": merge_document,
     "office_help": office_help,
-    # 位置控制
-    "move_docx": move_docx,
-    "move_xlsx": move_xlsx,
-    "move_pptx": move_pptx,
-    "swap_docx": swap_docx,
-    "swap_xlsx": swap_xlsx,
-    "swap_pptx": swap_pptx,
-    # 原始 XML
-    "raw_docx": raw_docx,
-    "raw_xlsx": raw_xlsx,
-    "raw_pptx": raw_pptx,
-    "raw_set_docx": raw_set_docx,
-    "raw_set_xlsx": raw_set_xlsx,
-    "raw_set_pptx": raw_set_pptx,
-    # 验证
-    "validate_docx": validate_docx,
-    "validate_xlsx": validate_xlsx,
-    "validate_pptx": validate_pptx,
-    # 批量操作
-    "batch_docx": batch_docx,
-    "batch_xlsx": batch_xlsx,
-    "batch_pptx": batch_pptx,
-    # 数据导入
-    "import_xlsx": import_xlsx,
-    # 驻留模式
-    "office_open": office_open,
-    "office_close": office_close,
-    "office_save": office_save,
-    # 清空和替换
-    "clear_docx": clear_docx,
-    "clear_xlsx": clear_xlsx,
-    "clear_pptx": clear_pptx,
-    "replace_docx": replace_docx,
-    "replace_xlsx": replace_xlsx,
-    "replace_pptx": replace_pptx,
 }
 
 

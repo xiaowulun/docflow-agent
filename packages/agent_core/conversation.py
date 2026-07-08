@@ -47,51 +47,6 @@ class ConversationAgent:
             timeout=60,
         )
         self.model = settings.llm_model
-        
-        # Agnes 视觉模型客户端
-        self.agnes_client = None
-        if settings.agnes_api_key:
-            self.agnes_client = OpenAI(
-                api_key=settings.agnes_api_key,
-                base_url=settings.agnes_base_url,
-                timeout=120,
-            )
-
-    def _needs_vision_model(self, messages: list[dict]) -> bool:
-        """
-        检测是否需要视觉模型。
-        
-        判断逻辑：
-        1. 消息中包含图片（image_url 类型）
-        2. 用户明确要求分析图片
-        """
-        for msg in messages:
-            content = msg.get("content", "")
-            
-            # 检查是否有图片内容
-            if isinstance(content, list):
-                for item in content:
-                    if isinstance(item, dict) and item.get("type") == "image_url":
-                        return True
-            
-            # 检查用户消息是否包含图片相关关键词
-            if msg.get("role") == "user" and isinstance(content, str):
-                vision_keywords = ["图片", "图像", "照片", "截图", "分析一下这张", "看看这个图"]
-                if any(kw in content for kw in vision_keywords):
-                    return True
-        
-        return False
-
-    def _get_model_and_client(self, messages: list[dict]):
-        """
-        根据消息内容选择合适的模型和客户端。
-        
-        Returns:
-            (client, model): 客户端和模型名称
-        """
-        if self._needs_vision_model(messages) and self.agnes_client:
-            return self.agnes_client, settings.agnes_vision_model
-        return self.client, self.model
 
     def get_available_tools(self) -> list[ToolInfo]:
         """返回可用工具的展示信息"""
@@ -402,18 +357,6 @@ class ConversationAgent:
                     "回复时必须使用纯自然中文，绝对禁止使用任何 Markdown 格式：不要用星号加粗、不要用井号标题、不要用竖线表格、不要用反引号代码块、不要用短横线或数字做列表符号。"
                     "直接用自然的口语化中文回答，段落之间空行即可，列举内容时直接用文字叙述或用数字加顿号（如：1、2、3、）。"
                     "除非用户明确要求列出内部细节，否则不要提及工具名称或技术实现。"
-                    "\n\n"
-                    "【PPT 制作规范 - 重要】"
-                    "创建 PPT 时，必须使用 add_pptx_slide_with_layout 工具，而不是 add_pptx。"
-                    "add_pptx_slide_with_layout 会自动计算元素位置，避免内容堆叠在左上角。\n"
-                    "用法示例：\n"
-                    "add_pptx_slide_with_layout(\n"
-                    "  file_path='demo.pptx',\n"
-                    "  title='幻灯片标题',\n"
-                    "  content=[{'type': 'shape', 'props': {'text': '正文内容'}}],\n"
-                    "  layout='title_content'  # 可选：title_only | title_content | two_column | image_text\n"
-                    ")\n"
-                    "只有在需要精细控制位置时，才使用 add_pptx 并手动指定 x/y/width/height 属性。"
                 ),
             }
         ]

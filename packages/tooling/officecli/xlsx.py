@@ -3,7 +3,6 @@ Excel (.xlsx) 工具封装
 
 基于 officecli 提供 Excel 工作簿的 L1-L2 层操作。
 """
-from __future__ import annotations
 
 from typing import Any
 
@@ -201,94 +200,3 @@ def import_xlsx(
         操作结果。
     """
     return run_officecli(["import", file_path, parent_path, source_file, format])
-
-
-@ToolRegistry.register("clear_xlsx")
-def clear_xlsx(file_path: str) -> dict[str, Any]:
-    """
-    清空 Excel 工作簿的所有工作表内容。
-
-    删除多余工作表，保留最后一个并清空其内容。适用于需要完全重写内容的场景。
-
-    Args:
-        file_path: Excel 文件路径。
-
-    Returns:
-        操作结果。
-    """
-    import json
-
-    # 查询所有工作表
-    result = run_officecli(["query", file_path, "sheet"])
-    if not result.get("success") or not result.get("data"):
-        return {"success": True, "message": "工作簿已为空"}
-
-    # 从 results 字段提取路径
-    data = result["data"]
-    if isinstance(data, dict) and "results" in data:
-        results = data["results"]
-        paths = [item.get("path") for item in results if isinstance(item, dict) and item.get("path")]
-    else:
-        paths = []
-
-    if not paths:
-        return {"success": True, "message": "工作簿已为空"}
-
-    commands: list[dict[str, Any]] = []
-
-    # 删除多余工作表（保留最后一个）
-    for path in paths[:-1]:
-        commands.append({"command": "remove", "path": path})
-
-    # 清空最后一个工作表的所有行
-    last_sheet = paths[-1]
-    row_result = run_officecli(["query", file_path, f"{last_sheet}!row"])
-    if row_result.get("success") and row_result.get("data"):
-        row_data = row_result["data"]
-        if isinstance(row_data, dict) and "results" in row_data:
-            for item in row_data["results"]:
-                if isinstance(item, dict) and item.get("path"):
-                    commands.append({"command": "remove", "path": item["path"]})
-
-    if not commands:
-        return {"success": True, "message": "工作簿已清空"}
-
-    return run_officecli(["batch", file_path, "--commands", json.dumps(commands)])
-
-
-@ToolRegistry.register("replace_xlsx")
-def replace_xlsx(file_path: str, new_content: list[dict[str, Any]]) -> dict[str, Any]:
-    """
-    用新内容完全替换 Excel 工作簿的所有内容。
-
-    先清空工作簿，然后批量添加新内容。适用于需要完全重写内容的场景。
-
-    Args:
-        file_path: Excel 文件路径。
-        new_content: 新内容列表，每个元素是一个字典，包含 type 和 props。
-                     例如：[{"type": "sheet", "props": {"name": "Sheet1"}}]
-
-    Returns:
-        操作结果。
-    """
-    import json
-
-    # 先清空
-    clear_result = clear_xlsx(file_path)
-    if not clear_result.get("success"):
-        return clear_result
-
-    # 再批量添加新内容
-    commands = [
-        {
-            "command": "add",
-            "parent": "/",
-            "type": item["type"],
-            "props": item.get("props", {}),
-        }
-        for item in new_content
-    ]
-
-    if commands:
-        return run_officecli(["batch", file_path, "--commands", json.dumps(commands)])
-    return {"success": True, "message": "工作簿已清空"}

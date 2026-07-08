@@ -1,25 +1,32 @@
 .PHONY: install dev run-api test lint clean
 
+PYTHON := ./.venv/bin/python
+PIP := $(PYTHON) -m pip
+PYTEST := $(PYTHON) -m pytest
+RUFF := ./.venv/bin/ruff
+UVICORN := $(PYTHON) -m uvicorn
+PORT ?= 8000
+
 # 安装依赖
 install:
-	pip install -e .
+	$(PIP) install -e .
 
 # 安装开发依赖
 dev:
-	pip install -e ".[dev]"
+	$(PIP) install -e ".[dev]"
 
 # 启动 API 服务
 run-api:
-	uvicorn apps.api.app.main:app --reload --port 8000
+	$(UVICORN) apps.api.app.main:app --reload --port $(PORT)
 
 # 运行测试
 test:
-	pytest
+	$(PYTEST)
 
 # 代码检查
 lint:
-	ruff check .
-	ruff format .
+	$(RUFF) check .
+	$(RUFF) format .
 
 # 清理缓存
 clean:

@@ -3,7 +3,6 @@ Word (.docx) 工具封装
 
 基于 officecli 提供 Word 文档的 L1-L2 层操作。
 """
-from __future__ import annotations
 
 from typing import Any
 
@@ -274,77 +273,3 @@ def batch_docx(file_path: str, commands: list[dict[str, Any]]) -> dict[str, Any]
 
     commands_json = json.dumps(commands)
     return run_officecli(["batch", file_path, "--commands", commands_json])
-
-
-@ToolRegistry.register("clear_docx")
-def clear_docx(file_path: str) -> dict[str, Any]:
-    """
-    清空 Word 文档的所有内容（保留文档结构）。
-
-    删除 body 下的所有段落、表格等元素，但保留文档的样式、页眉页脚等。
-    适用于需要完全重写文档内容的场景。
-
-    Args:
-        file_path: Word 文件路径。
-
-    Returns:
-        操作结果。
-    """
-    import json
-
-    # 查询所有段落并删除
-    result = run_officecli(["query", file_path, "paragraph"])
-    if not result.get("success") or not result.get("data"):
-        return {"success": True, "message": "文档已为空"}
-
-    # 从 results 字段提取路径
-    data = result["data"]
-    if isinstance(data, dict) and "results" in data:
-        results = data["results"]
-        paths = [item.get("path") for item in results if isinstance(item, dict) and item.get("path")]
-    else:
-        paths = []
-
-    if not paths:
-        return {"success": True, "message": "文档已为空"}
-
-    commands = [{"command": "remove", "path": path} for path in paths]
-    return run_officecli(["batch", file_path, "--commands", json.dumps(commands)])
-
-
-@ToolRegistry.register("replace_docx")
-def replace_docx(file_path: str, new_content: list[dict[str, Any]]) -> dict[str, Any]:
-    """
-    用新内容完全替换 Word 文档的所有内容。
-
-    先清空文档,然后批量添加新内容。适用于需要完全重写文档的场景。
-
-    Args:
-        file_path: Word 文件路径。
-        new_content: 新内容列表,每个元素是一个字典,包含 type 和 props。
-                     例如：[{"type": "paragraph", "props": {"text": "新标题", "style": "Heading1"}}]
-
-    Returns:
-        操作结果。
-    """
-    import json
-
-    # 先清空
-    clear_result = clear_docx(file_path)
-    if not clear_result.get("success"):
-        return clear_result
-
-    # 再批量添加新内容
-    commands = [
-        {
-            "command": "add",
-            "parent": "/body",
-            "type": item["type"],
-            "props": item.get("props", {}),
-        }
-        for item in new_content
-    ]
-
-    if commands:
-        return run_officecli(["batch", file_path, "--commands", json.dumps(commands)])
-    return {"success": True, "message": "文档已清空"}

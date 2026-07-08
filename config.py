@@ -21,12 +21,6 @@ class Settings(BaseSettings):
     llm_base_url: str = "https://api.deepseek.com"
     llm_model: str = "deepseek-chat"
 
-    # Agnes 视觉模型配置（用于图片生成和分析）
-    agnes_api_key: str = ""
-    agnes_base_url: str = "https://api.agnes-ai.com/v1"
-    agnes_image_model: str = "agnes-image-2.1-flash"
-    agnes_vision_model: str = "agnes-vision-1.0"
-
     # 存储路径（使用绝对路径，避免 cwd 变化导致找不到文件）
     storage_dir: Path = _PROJECT_ROOT / "storage/files"
     sqlite_path: Path = _PROJECT_ROOT / "storage/db/office_agent.db"

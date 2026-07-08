@@ -4,7 +4,6 @@ OfficeCLI 底层封装
 负责检测 officecli 二进制、执行命令、解析 JSON 输出和统一错误处理。
 所有调用默认追加 --json 以获得结构化输出。
 """
-from __future__ import annotations
 
 import json
 import os
@@ -55,8 +54,6 @@ def _clean_env() -> dict[str, str]:
     env = os.environ.copy()
     for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY"):
         env.pop(key, None)
-    # 允许 batch 命令在 stdin 重定向时正常工作
-    env["OFFICECLI_BATCH_ALLOW_STDIN_REDIRECT"] = "1"
     return env
 
 
@@ -99,7 +96,6 @@ def run_officecli(
             text=True,
             timeout=timeout,
             env=_clean_env(),
-            stdin=subprocess.DEVNULL,
         )
     except subprocess.TimeoutExpired as exc:
         raise OfficeCLIError(f"officecli 执行超时 ({timeout}s): {' '.join(cmd)}") from exc

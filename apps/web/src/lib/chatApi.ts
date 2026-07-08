@@ -45,9 +45,117 @@ export interface SessionSummary {
   title: string;
 }
 
-export interface ToolInfo {
+export interface ChatFileMeta {
+  id: string;
+  filename: string;
+  file_type: string;
+  extension: string;
+  size_bytes: number;
+}
+
+export interface ResearchReference {
+  title: string;
+  url: string;
+  note: string;
+}
+
+export interface ResearchArtifact {
+  topic: string;
+  user_goal: string;
+  summary: string;
+  key_points: string[];
+  queries: string[];
+  references: ResearchReference[];
+  source_packets: Record<string, unknown>[];
+}
+
+export interface ConfirmationRequest {
+  request_id: string;
+  kind: "plan_review" | "risky_action" | "ambiguity_resolution";
+  stage: "analyzing" | "planned" | "executing";
+  message: string;
+  blocking: boolean;
+  options: string[];
+  details: Record<string, unknown>;
+  resume_from: string | null;
+}
+
+export interface VerificationCheck {
   name: string;
-  description: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface ExecutionActionResult {
+  action_id: string;
+  tool_name: string;
+  success: boolean;
+  output: Record<string, unknown>;
+  error: string | null;
+}
+
+export interface OutputFileRef {
+  content_id?: string;
+  title: string;
+  file_path: string;
+  output_format: string;
+}
+
+export interface TaskExecutionResult {
+  success: boolean;
+  error?: string;
+  output_files?: OutputFileRef[];
+  verification?: {
+    passed: boolean;
+    checks: VerificationCheck[];
+  };
+  execution_results?: ExecutionActionResult[];
+}
+
+export interface TaskStepState {
+  label: string;
+  status: "done" | "active" | "pending" | "failed";
+  detail?: string;
+}
+
+export interface TaskInputSource {
+  kind: string;
+  label: string;
+  detail: string;
+}
+
+export interface TaskOutputTarget {
+  title?: string;
+  file_path?: string;
+  output_format?: string;
+}
+
+export interface TaskEvent {
+  task_id: string;
+  status: string;
+  task_type?: string;
+  runtime_mode?: string;
+  execution_path?: string;
+  artifact_kind?: string;
+  input_sources?: TaskInputSource[] | null;
+  output_target?: TaskOutputTarget | null;
+  steps?: TaskStepState[] | null;
+  plan_display?: string;
+  confirmation_request?: ConfirmationRequest | null;
+  result?: TaskExecutionResult | null;
+  message?: string | null;
+  error?: string | null;
+}
+
+export interface ChatMessageMetadata {
+  files?: ChatFileMeta[];
+  task_event?: TaskEvent;
+  output_files?: OutputFileRef[];
+  research_artifact?: ResearchArtifact;
+  response_ms?: number;
+  processing_mode?: string;
+  content_focus?: string;
+  stage_timings_ms?: Record<string, number>;
 }
 
 export interface ChatMessage {
@@ -56,9 +164,7 @@ export interface ChatMessage {
   tool_name?: string;
   tool_calls?: { name: string; arguments: any }[];
   created_at?: string;
-  metadata?: {
-    files?: Array<{id: string; filename: string; file_type: string; extension: string; size_bytes: number}>;
-  };
+  metadata?: ChatMessageMetadata;
 }
 
 export interface SessionContent {
@@ -79,7 +185,7 @@ export interface SessionDetail {
   status: string;
   model: string;
   messages: ChatMessage[];
-  tools: ToolInfo[];
+  tasks?: TaskEvent[];
   contents: SessionContent[];
   createdAt: string;
   updatedAt: string;
@@ -103,6 +209,13 @@ export function getSession(id: string): Promise<SessionDetail> {
   return request<SessionDetail>(`${API_BASE}/chat/sessions/${id}`);
 }
 
+export function downloadSessionContent(sessionId: string, contentId: string): void {
+  window.open(
+    `${API_BASE}/chat/sessions/${sessionId}/contents/${contentId}/download`,
+    "_blank"
+  );
+}
+
 /** 删除会话 */
 export function deleteSession(id: string): Promise<void> {
   return request<void>(`${API_BASE}/chat/sessions/${id}`, {
@@ -119,28 +232,13 @@ export function renameSession(id: string, title: string): Promise<SessionDetail>
   });
 }
 
-/** 发送消息（驱动 agent 循环） */
-export function sendMessage(
-  sessionId: string,
-  content: string,
-  fileIds: string[] = []
-): Promise<{ reply: string }> {
-  return request<{ reply: string }>(
-    `${API_BASE}/chat/sessions/${sessionId}/messages`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ content, file_ids: fileIds }),
-    }
-  );
-}
-
 /** 上传文件 */
 export async function uploadFile(file: File): Promise<{
   id: string;
   filename: string;
   file_type: string;
   extension: string;
+  file_path: string;
   size_bytes: number;
   extracted_text?: string;
 }> {
@@ -181,6 +279,7 @@ export type StreamEvent =
   | { type: "text"; content: string }
   | { type: "tool_call"; tools: string[] }
   | { type: "tool_result"; name: string; result: any }
+  | { type: "task_event"; task: TaskEvent }
   | { type: "done" }
   | { type: "error"; message: string };
 
@@ -234,4 +333,23 @@ export async function* sendMessageStream(
       }
     }
   }
+}
+
+export function confirmSessionTask(
+  sessionId: string,
+  taskId: string,
+  confirmed: boolean,
+  userInput?: string
+): Promise<{ message: ChatMessage; session: SessionDetail }> {
+  return request<{ message: ChatMessage; session: SessionDetail }>(
+    `${API_BASE}/chat/sessions/${sessionId}/tasks/${taskId}/confirm`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        confirmed,
+        user_input: userInput,
+      }),
+    }
+  );
 }

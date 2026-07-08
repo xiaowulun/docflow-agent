@@ -9,7 +9,7 @@ interface AstronautProps {
 export default function Astronaut({ size = 36, className = "", animated = true }: AstronautProps) {
   return (
     <div
-      className={`flex items-center justify-center overflow-hidden rounded-xl bg-gradient-to-b from-zinc-100 to-zinc-300 shadow-md ring-1 ring-zinc-200/60 ${className}`}
+      className={`flex items-center justify-center overflow-hidden rounded-xl bg-gradient-to-b from-zinc-100 to-zinc-200 shadow-sm ring-1 ring-zinc-200/60 ${className}`}
       style={{ width: size, height: size }}
     >
       <svg viewBox="0 0 40 40" className="h-full w-full" xmlns="http://www.w3.org/2000/svg">
@@ -21,8 +21,8 @@ export default function Astronaut({ size = 36, className = "", animated = true }
         <ellipse cx="20" cy="17.5" rx="11" ry="8.5" fill="#18181b" />
         <ellipse cx="15" cy="14" rx="3" ry="3.5" fill="white" opacity="0.08" />
         <ellipse cx="26" cy="19" rx="1.5" ry="2" fill="white" opacity="0.05" />
-        <circle cx="16" cy="17" r="1.6" fill="#34d399" className={animated ? "eye-blink" : ""} />
-        <circle cx="24" cy="17" r="1.6" fill="#34d399" className={animated ? "eye-blink" : ""} />
+        <circle cx="16" cy="17" r="1.6" fill="#6366f1" className={animated ? "eye-blink" : ""} />
+        <circle cx="24" cy="17" r="1.6" fill="#6366f1" className={animated ? "eye-blink" : ""} />
         <rect x="4" y="15" width="4" height="7" rx="1.5" fill="#71717a" />
         <rect x="3" y="17" width="1.5" height="3" rx="0.75" fill="#52525b" />
         <rect x="32" y="15" width="4" height="7" rx="1.5" fill="#71717a" />

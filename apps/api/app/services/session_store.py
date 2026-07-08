@@ -18,17 +18,18 @@ _SESSIONS_DIR = Path("storage/sessions")
 class SessionStore:
     """会话存储（JSON 文件持久化，线程安全）"""
 
-    def __init__(self):
-        _SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    def __init__(self, storage_dir: Path | None = None):
+        self._sessions_dir = storage_dir or _SESSIONS_DIR
+        self._sessions_dir.mkdir(parents=True, exist_ok=True)
         self._sessions: dict[str, Session] = {}
         self._lock = threading.Lock()
         self._load_all()
 
     def _session_file(self, session_id: str) -> Path:
-        return _SESSIONS_DIR / f"{session_id}.json"
+        return self._sessions_dir / f"{session_id}.json"
 
     def _load_all(self):
-        for f in _SESSIONS_DIR.glob("*.json"):
+        for f in self._sessions_dir.glob("*.json"):
             try:
                 data = json.loads(f.read_text(encoding="utf-8"))
                 session = Session(**data)
@@ -63,6 +64,14 @@ class SessionStore:
                 self._session_file(session_id).unlink(missing_ok=True)
                 return True
             return False
+
+    def save(self, session: Session, *, touch: bool = False) -> Session:
+        with self._lock:
+            if touch:
+                session.touch()
+            self._sessions[session.id] = session
+            self._save(session)
+        return session
 
     def update(self, session_id: str) -> Session | None:
         with self._lock:

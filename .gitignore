@@ -43,3 +43,16 @@ out/
 # OS
 .DS_Store
 Thumbs.db
+
+# 缓存和构建产物
+.codegraph/
+.agents/
+*.tsbuildinfo
+create_files/
+
+# 会话存储
+storage/sessions/
+storage/feishu_sessions.json
+
+# 技能锁文件
+skills-lock.json

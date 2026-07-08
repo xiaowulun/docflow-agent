@@ -11,7 +11,8 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from apps.api.app.routers import chat, files, tasks
+from apps.api.app.routers import chat, feishu, files, tasks
+from apps.api.app.services.feishu_bot import get_feishu_bot_service
 from config import settings
 
 
@@ -22,8 +23,11 @@ async def lifespan(app: FastAPI):
     settings.upload_dir.mkdir(parents=True, exist_ok=True)
     settings.output_dir.mkdir(parents=True, exist_ok=True)
     Path(settings.sqlite_path).parent.mkdir(parents=True, exist_ok=True)
+    feishu_bot = get_feishu_bot_service()
+    feishu_bot.start()
     yield
     # 关闭时清理（如有需要）
+    feishu_bot.shutdown()
 
 
 app = FastAPI(
@@ -46,6 +50,7 @@ app.add_middleware(
 app.include_router(tasks.router, prefix="/api/tasks", tags=["tasks"])
 app.include_router(files.router, prefix="/api/files", tags=["files"])
 app.include_router(chat.router, prefix="/api/chat", tags=["chat"])
+app.include_router(feishu.router, prefix="/api/feishu", tags=["feishu"])
 
 
 @app.get("/")

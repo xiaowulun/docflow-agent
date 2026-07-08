@@ -32,6 +32,26 @@ class ToolCallInfo(BaseModel):
     arguments: dict
 
 
+class ResearchReference(BaseModel):
+    """单条研究参考来源"""
+
+    title: str = ""
+    url: str = ""
+    note: str = ""
+
+
+class ResearchArtifact(BaseModel):
+    """结构化研究结果，可在后续文档任务中复用"""
+
+    topic: str
+    user_goal: str = ""
+    summary: str = ""
+    key_points: list[str] = Field(default_factory=list)
+    queries: list[str] = Field(default_factory=list)
+    references: list[ResearchReference] = Field(default_factory=list)
+    source_packets: list[dict] = Field(default_factory=list)
+
+
 class Message(BaseModel):
     """单条对话消息
 
