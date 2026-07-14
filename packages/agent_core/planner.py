@@ -140,7 +140,6 @@ def generate_plan(
 
     # 解析响应
     content = response.choices[0].message.content
-    print(f"[planner] LLM 原始返回:\n{content}")
     plan_data = _parse_json_content(content)
 
     # 构造 Action 列表

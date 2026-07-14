@@ -17,6 +17,8 @@ import {
   X,
 } from "lucide-react";
 import {
+  confirmSessionTask,
+  confirmSessionTaskStream,
   downloadSessionContent,
   getSession,
   sendMessageStream,
@@ -313,6 +315,24 @@ function isDoneTaskStage(task: TaskEvent, label: string): boolean {
   return !!task.steps?.some((step) => step.label === label && step.status === "done");
 }
 
+function inferArtifactKind(title: string, task?: TaskEvent | null): string | null {
+  const outputFormat = task?.output_target?.output_format || task?.artifact_kind || "";
+  if (outputFormat) return outputFormat.toUpperCase();
+  if (/(xlsx|excel|表格|财务|数据)/i.test(title)) return "XLSX";
+  if (/(ppt|pptx|演示|幻灯片)/i.test(title)) return "PPTX";
+  if (/(docx|word|报告|文档|合同)/i.test(title)) return "DOCX";
+  if (/pdf/i.test(title)) return "PDF";
+  return null;
+}
+
+function getArtifactChipTone(kind: string | null): string {
+  if (kind === "XLSX") return "bg-emerald-50 text-emerald-700";
+  if (kind === "PPTX") return "bg-orange-50 text-orange-700";
+  if (kind === "PDF") return "bg-fuchsia-50 text-fuchsia-700";
+  if (kind === "DOCX") return "bg-blue-50 text-blue-700";
+  return "bg-stone-100 text-stone-700";
+}
+
 export default function ChatWindow({
   sessionId,
   onMessageSent,
@@ -506,63 +526,48 @@ export default function ChatWindow({
   const handleTaskDecision = async (taskId: string, confirmed: boolean) => {
     if (!sessionId || sending) return;
 
-    const confirmationText = confirmed ? "确认" : "拒绝";
-
     setSending(true);
     setStreamingContent(confirmed ? "正在继续执行当前任务..." : "正在停止当前任务...");
     setStreamingTools([]);
     setStreamingToolResults([]);
     setStreamingTaskEvent(null);
-    onTaskEventChange?.(sessionId, null);
     startThinkingTimer();
-    setSession((prev) =>
-      prev
-        ? {
-            ...prev,
-            messages: [
-              ...prev.messages,
-              {
-                role: "user",
-                content: confirmationText,
-                created_at: new Date().toISOString(),
-              },
-            ],
-            status: "thinking",
-          }
-        : prev
-    );
 
     try {
-      for await (const event of sendMessageStream(sessionId, confirmationText)) {
-        if (event.type === "text") {
-          setStreamingContent((current) => event.content || current);
-        } else if (event.type === "tool_call") {
-          setStreamingTools(event.tools);
-        } else if (event.type === "tool_result") {
-          setStreamingToolResults((prev) => [
-            ...prev,
-            { name: event.name, summary: summarizeToolResult(event.name, event.result) },
-          ]);
-        } else if (event.type === "task_event") {
+      // 使用 SSE 流式接口
+      for await (const event of confirmSessionTaskStream(
+        sessionId,
+        taskId,
+        confirmed,
+        confirmed ? "确认" : "取消"
+      )) {
+        if (event.type === "task_event") {
           setStreamingTaskEvent(event.task);
           onTaskEventChange?.(sessionId, event.task);
           if (event.task.message) {
             setStreamingContent(event.task.message);
           }
+        } else if (event.type === "tool_call") {
+          setStreamingTools(event.tools);
+        } else if (event.type === "tool_result") {
+          setStreamingToolResults((prev) => [
+            ...prev,
+            {
+              name: event.name,
+              summary: summarizeToolResult(event.name, event.result),
+            },
+          ]);
+        } else if (event.type === "text") {
+          setStreamingContent((prev) => prev + event.content);
         } else if (event.type === "done") {
-          stopThinkingTimer();
           refresh();
           onMessageSent?.();
         } else if (event.type === "error") {
-          stopThinkingTimer();
           throw new Error(event.message);
         }
       }
     } catch (error: any) {
       alert(error.message || "任务处理失败");
-      if (sessionId) {
-        onTaskEventChange?.(sessionId, null);
-      }
       refresh();
     } finally {
       stopThinkingTimer();
@@ -594,24 +599,41 @@ export default function ChatWindow({
   }
 
   const sessionStatus = session?.status || "idle";
-  const statusOk = sessionStatus !== "error";
+  const activeTask = streamingTaskEvent || session?.tasks?.[0] || null;
+  const artifactKind = inferArtifactKind(session?.title || "", activeTask);
+  const statusLabel =
+    sending || activeTask?.status === "executing" || activeTask?.status === "analyzing"
+      ? "处理中"
+      : sessionStatus === "error"
+        ? "异常"
+        : "待命";
+  const statusTone =
+    statusLabel === "处理中"
+      ? "text-[#cf5b2c]"
+      : statusLabel === "异常"
+        ? "text-red-600"
+        : "text-[#8f7e69]";
 
   return (
-    <div className="flex flex-1 flex-col bg-white min-w-0">
-      {/* Top Bar */}
-      <div className="flex items-center justify-between border-b border-gray-100 px-5 py-2.5">
-        <div className="flex items-center gap-2">
-          <span className={`inline-block h-1.5 w-1.5 rounded-full ${statusOk ? "bg-emerald-500 animate-breathe" : "bg-red-500"}`} />
-          <span className={`text-[11px] font-medium ${statusOk ? "text-emerald-600" : "text-red-600"}`}>
-            {session ? (statusOk ? "运行正常" : "连接异常") : "未连接"}
-          </span>
+    <div className="flex min-w-0 flex-1 flex-col bg-[#f7f1e8]">
+      <div className="flex items-center justify-between border-b border-[#ddd2bf] px-7 py-5">
+        <div className="flex min-w-0 items-center gap-4">
+          <h1 className="truncate text-[17px] font-semibold tracking-tight text-[#2f2922]">
+            {session?.title || "DocFlow 工作台"}
+          </h1>
+          {artifactKind ? (
+            <span className={`rounded-xl px-2.5 py-0.5 text-[12px] font-semibold ${getArtifactChipTone(artifactKind)}`}>
+              {artifactKind}
+            </span>
+          ) : null}
         </div>
-        <div className="flex items-center gap-3">
-          <span className="text-[11px] text-gray-400">
-            模型: <span className="text-gray-600 font-mono">{session?.model || "deepseek-chat"}</span>
-          </span>
-          <button className="flex h-6 w-6 items-center justify-center rounded-md text-gray-400 transition hover:bg-gray-100 hover:text-gray-600">
-            <Settings size={13} strokeWidth={2} />
+        <div className="flex items-center gap-4">
+          <div className={`flex items-center gap-2 text-[12px] font-medium ${statusTone}`}>
+            <span className="h-2 w-2 rounded-full bg-current opacity-80" />
+            {statusLabel}
+          </div>
+          <button className="flex h-9 w-9 items-center justify-center rounded-full text-[#8f7e69] transition hover:bg-[#ece3d5] hover:text-[#5d4f42]">
+            <Settings size={16} strokeWidth={2} />
           </button>
         </div>
       </div>
@@ -622,7 +644,7 @@ export default function ChatWindow({
         ) : turns.length === 0 && !sending ? (
           <WelcomeScreen onSend={handleSendQuick} />
         ) : (
-          <div className="mx-auto w-full max-w-3xl px-8 pb-4 pt-2">
+          <div className="mx-auto w-full max-w-[980px] px-7 pb-6 pt-7">
             {turns.map((turn, index) => (
               <TurnView
                 key={`turn-${index}-${turn.user.created_at ?? index}`}
@@ -635,34 +657,34 @@ export default function ChatWindow({
             {sending && (
               <div>
                 {streamingTools.length > 0 && (
-                  <div className="mb-2 ml-11">
-                    <div className="flex items-center gap-1.5 text-[11px] text-gray-400">
-                      <ChevronRight size={11} className="rotate-90" strokeWidth={2} />
+                  <div className="mb-3 ml-10">
+                    <div className="flex items-center gap-1.5 text-[11px] text-[#9f907d]">
+                      <ChevronRight size={10} className="rotate-90" strokeWidth={2} />
                       处理中
-                      <span className="rounded bg-gray-100 px-1.5 py-0.5 font-mono text-[10px] text-gray-500">
+                      <span className="rounded-xl bg-[#efe5d8] px-2 py-0.5 font-mono text-[10px] text-[#806e5d]">
                         {streamingTools.length} 次工具调用
                       </span>
                     </div>
-                    <div className="mt-1 flex flex-wrap gap-1">
+                    <div className="mt-2 flex flex-wrap gap-2">
                       {streamingTools.map((name, index) => (
                         <div
                           key={`${name}-${index}`}
-                          className="inline-flex items-center gap-1.5 rounded-md bg-gray-50 px-2 py-1 text-[11px] text-gray-500 border border-gray-200/60"
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-[#e4d6c5] bg-[#faf5ee] px-3 py-1.5 text-[10px] text-[#725f4e]"
                         >
-                          <FileText size={10} className="text-gray-400" strokeWidth={2} />
-                          <span className="font-medium text-gray-600">{name}</span>
+                          <FileText size={10} className="text-[#b08e6a]" strokeWidth={2} />
+                          <span className="font-medium">{name}</span>
                         </div>
                       ))}
                     </div>
                     {streamingToolResults.length > 0 && (
-                      <div className="mt-2 space-y-1">
+                      <div className="mt-3 space-y-2">
                         {streamingToolResults.map((item, index) => (
                           <div
                             key={`${item.name}-${index}`}
-                            className="rounded-lg border border-gray-100 bg-gray-50 px-3 py-2 text-[11px] leading-relaxed text-gray-500"
+                            className="rounded-2xl border border-[#e4d7c6] bg-white px-4 py-3 text-[11px] leading-relaxed text-[#6d6050]"
                           >
-                            <span className="font-medium text-gray-700">{item.name}</span>
-                            <span className="text-gray-400"> · </span>
+                            <span className="font-medium text-[#2f2922]">{item.name}</span>
+                            <span className="text-[#b5a48d]"> · </span>
                             <span>{item.summary}</span>
                           </div>
                         ))}
@@ -679,23 +701,23 @@ export default function ChatWindow({
                     compact
                   />
                 ) : (
-                  <div className="flex items-start gap-3 py-3">
+                  <div className="flex items-start gap-3 py-2">
                     <div className="mt-0.5 flex-shrink-0">
-                      <Logo size={28} />
+                      <Logo size={24} />
                     </div>
                     <div className="flex min-w-0 flex-1 flex-col items-start gap-1.5">
                       <div className="flex items-center gap-2">
-                        <span className="text-[10px] font-semibold text-gray-500">DocFlow</span>
-                        <span className="rounded-full bg-indigo-50 px-2 py-0.5 font-mono text-[9px] text-indigo-500">
+                        <span className="text-[11px] font-semibold text-[#6f5c4b]">DocFlow</span>
+                        <span className="rounded-full bg-[#efe4d6] px-2 py-0.5 font-mono text-[10px] text-[#c96332]">
                           {formatDuration(thinkingElapsed)}
                         </span>
                       </div>
-                      <div className="max-w-full whitespace-pre-wrap rounded-2xl rounded-tl-sm bg-gray-50 border border-gray-100 px-4 py-3 text-[13px] leading-relaxed text-gray-700">
+                      <div className="max-w-full whitespace-pre-wrap rounded-[24px] rounded-tl-sm border border-[#e6d8c7] bg-white px-5 py-3.5 text-[13px] leading-7 text-[#56493d] shadow-[0_1px_0_rgba(128,95,55,0.04)]">
                         {streamingContent || (
-                          <span className="flex items-center gap-1.5 text-gray-400">
-                            <span className="think-dot h-1.5 w-1.5 rounded-full bg-gray-300" />
-                            <span className="think-dot h-1.5 w-1.5 rounded-full bg-gray-300" />
-                            <span className="think-dot h-1.5 w-1.5 rounded-full bg-gray-300" />
+                          <span className="flex items-center gap-1.5 text-[#b2a18c]">
+                            <span className="think-dot h-1.5 w-1.5 rounded-full bg-[#c7b8a4]" />
+                            <span className="think-dot h-1.5 w-1.5 rounded-full bg-[#c7b8a4]" />
+                            <span className="think-dot h-1.5 w-1.5 rounded-full bg-[#c7b8a4]" />
                           </span>
                         )}
                       </div>
@@ -709,21 +731,21 @@ export default function ChatWindow({
         )}
       </div>
 
-      <div className="px-4 pb-4 pt-2">
-        <div className="mx-auto w-full max-w-3xl">
+      <div className="border-t border-[#ddd2bf] px-6 pb-5 pt-4">
+        <div className="mx-auto w-full max-w-[980px]">
           {pendingFiles.length > 0 && (
-            <div className="mb-2 flex flex-wrap gap-2">
+            <div className="mb-3 flex flex-wrap gap-2">
               {pendingFiles.map((file) => (
-                <div key={file.id} className="flex items-center gap-2 rounded-lg bg-gray-50 border border-gray-200/80 px-3 py-1.5 text-[11px]">
+                <div key={file.id} className="flex items-center gap-2 rounded-2xl border border-[#e3d5c4] bg-white px-3 py-2 text-[12px]">
                   {file.file_type === "image" ? (
-                    <Image size={12} className="text-indigo-500" strokeWidth={2} />
+                    <Image size={12} className="text-[#cf5b2c]" strokeWidth={2} />
                   ) : (
-                    <FileText size={12} className="text-gray-500" strokeWidth={2} />
+                    <FileText size={12} className="text-[#8e7e6b]" strokeWidth={2} />
                   )}
-                  <span className="max-w-[120px] truncate text-gray-700">{file.filename}</span>
-                  <span className="text-gray-400">{formatFileSize(file.size_bytes)}</span>
+                  <span className="max-w-[180px] truncate text-[#4f4338]">{file.filename}</span>
+                  <span className="text-[#9b8c78]">{formatFileSize(file.size_bytes)}</span>
                   {!sending && (
-                    <button onClick={() => removePendingFile(file.id)} className="ml-1 text-gray-400 hover:text-red-500">
+                    <button onClick={() => removePendingFile(file.id)} className="ml-1 text-[#b29f88] hover:text-red-500">
                       <X size={11} strokeWidth={2} />
                     </button>
                   )}
@@ -732,19 +754,19 @@ export default function ChatWindow({
             </div>
           )}
 
-          <div className="gradient-border rounded-2xl">
-            <div className="flex items-end gap-2 rounded-2xl border border-gray-200 bg-white px-4 py-3 shadow-sm transition focus-within:border-gray-300 focus-within:shadow-md">
+          <div className="rounded-[26px] border border-[#e3d5c4] bg-white px-5 py-3.5 shadow-[0_1px_0_rgba(128,95,55,0.05)]">
+            <div className="flex items-end gap-3">
               <input ref={fileInputRef} type="file" multiple accept={ACCEPTED_TYPES} onChange={handleFileSelect} className="hidden" />
               <button
                 onClick={() => fileInputRef.current?.click()}
                 disabled={sending || uploading}
-                className="flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-lg text-gray-400 transition hover:bg-gray-100 hover:text-gray-600 disabled:cursor-not-allowed disabled:opacity-40"
+                className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-full text-[#8f7e69] transition hover:bg-[#f4ecdf] hover:text-[#5d4f42] disabled:cursor-not-allowed disabled:opacity-40"
                 title="上传文件"
               >
                 {uploading ? (
-                  <span className="think-dot h-3 w-3 rounded-full bg-gray-300" />
+                  <span className="think-dot h-3 w-3 rounded-full bg-[#c7b8a4]" />
                 ) : (
-                  <Paperclip size={14} strokeWidth={2} />
+                  <Paperclip size={18} strokeWidth={2} />
                 )}
               </button>
 
@@ -759,43 +781,42 @@ export default function ChatWindow({
                     ? activeAmbiguityTask
                       ? "补充文档要求，按 Enter 继续当前任务"
                       : pendingFiles.length > 0
-                        ? "直接描述你的处理需求，按 Enter 发送"
-                        : "给 DocFlow 发送消息"
+                        ? "发送消息，或上传文档开始处理..."
+                        : "发送消息，或上传文档开始处理..."
                     : "请先选择或新建会话"
                 }
                 rows={1}
-                className="max-h-[200px] flex-1 resize-none bg-transparent py-1 text-[13px] text-gray-800 outline-none placeholder:text-gray-400 disabled:cursor-not-allowed"
+                className="max-h-[200px] flex-1 resize-none bg-transparent py-1.5 text-[16px] text-[#40352b] outline-none placeholder:text-[#b3a28d] disabled:cursor-not-allowed"
               />
               <button
                 onClick={handleSend}
                 disabled={!sessionId || sending || (!input.trim() && pendingFiles.length === 0)}
-                className="flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-lg transition disabled:cursor-not-allowed disabled:opacity-30"
+                className="flex h-11 w-11 flex-shrink-0 items-center justify-center rounded-full transition disabled:cursor-not-allowed disabled:opacity-30"
                 style={{
                   background: (!sessionId || sending || (!input.trim() && pendingFiles.length === 0))
-                    ? "#e5e7eb"
-                    : "linear-gradient(135deg, #6366f1, #8b5cf6)",
+                    ? "#e5dccf"
+                    : "#c9551f",
                 }}
               >
-                <ArrowUp size={14} strokeWidth={2.5} className="text-white" />
+                <ArrowUp size={18} strokeWidth={2.5} className="text-white" />
               </button>
             </div>
           </div>
 
-          {/* Context Bar */}
-          <div className="mt-2 flex items-center justify-between px-1">
-            <span className="text-[10px] text-gray-400">
-              DocFlow 可能会出错，请核实重要信息。
+          <div className="mt-3 flex items-center justify-between px-2">
+            <span className="text-[12px] text-[#9b8c78]">
+              支持 `.docx`、`.xlsx`、`.pptx`、`.pdf` 及图片
             </span>
             <div className="flex items-center gap-2">
-              <span className="text-[10px] text-gray-400">
-                上下文 {(estimateTokens(session?.messages ?? [])).toLocaleString()} / 65,536 tokens
+              <span className="text-[11px] text-[#a3927f]">
+                上下文 {(estimateTokens(session?.messages ?? [])).toLocaleString()} / 65,536
               </span>
-              <div className="h-1 w-16 overflow-hidden rounded-full bg-gray-100">
+              <div className="h-1.5 w-20 overflow-hidden rounded-full bg-[#e8dccd]">
                 <div
                   className="h-full rounded-full transition-all duration-500"
                   style={{
                     width: `${Math.min((estimateTokens(session?.messages ?? []) / 65536) * 100, 100)}%`,
-                    background: "linear-gradient(90deg, #6366f1, #8b5cf6)",
+                    background: "#cf5b2c",
                   }}
                 />
               </div>
@@ -863,10 +884,10 @@ function TurnView({
       )}
 
       {hasThinking && (
-        <div className="mb-2 ml-11">
+        <div className="mb-3 ml-12">
           <button
             onClick={() => setShowThinking((value) => !value)}
-            className="flex items-center gap-1.5 text-[11px] text-gray-400 transition hover:text-gray-600"
+            className="flex items-center gap-1.5 text-[12px] text-[#9e8f7c] transition hover:text-[#6b5c4d]"
           >
             <ChevronRight
               size={11}
@@ -874,12 +895,12 @@ function TurnView({
               strokeWidth={2}
             />
             {processLabel}
-            <span className="rounded bg-gray-100 px-1.5 py-0.5 font-mono text-[9px] text-gray-500">
+            <span className="rounded-xl bg-[#ede2d5] px-2 py-0.5 font-mono text-[10px] text-[#7f6d5d]">
               {toolCallCount} 次工具调用
             </span>
           </button>
           {showThinking && (
-            <div className="mt-1 space-y-1">
+            <div className="mt-2 space-y-2">
               {turn.thinking.map((message, index) => {
                 if (message.role === "assistant" && message.tool_calls) {
                   return (
@@ -887,10 +908,10 @@ function TurnView({
                       {message.tool_calls.map((toolCall, toolIndex) => (
                         <div
                           key={`${toolCall.name}-${toolIndex}`}
-                          className="inline-flex items-center gap-1.5 rounded-md bg-gray-50 px-2 py-1 text-[11px] text-gray-500 border border-gray-200/60"
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-[#e4d7c6] bg-[#faf5ee] px-3 py-1.5 text-[11px] text-[#725f4e]"
                         >
-                          <FileText size={10} className="text-gray-400" strokeWidth={2} />
-                          <span className="font-medium text-gray-600">{toolCall.name}</span>
+                          <FileText size={10} className="text-[#b08e6a]" strokeWidth={2} />
+                          <span className="font-medium">{toolCall.name}</span>
                         </div>
                       ))}
                     </div>
@@ -900,7 +921,7 @@ function TurnView({
                   return (
                     <div
                       key={index}
-                      className="rounded-lg bg-gray-50 border border-gray-100 px-3 py-2 text-[11px] leading-relaxed text-gray-500"
+                      className="rounded-2xl border border-[#e4d7c6] bg-white px-4 py-3 text-[12px] leading-relaxed text-[#6b5e50]"
                     >
                       {summarizeToolMessage(message)}
                     </div>
@@ -947,25 +968,25 @@ function UserBubble({
   onEdit?: () => void;
 }) {
   return (
-    <div className="group flex items-start justify-end gap-3 py-3">
+    <div className="group flex items-start justify-end gap-3 py-2">
       <div className="relative max-w-[78%]">
         {files && files.length > 0 && (
           <div className="mb-2 flex flex-wrap gap-2">
             {files.map((file) => (
-              <div key={file.id} className="flex items-center gap-2 rounded-lg bg-gray-50 border border-gray-200/80 px-3 py-1.5 text-[11px]">
+              <div key={file.id} className="flex items-center gap-2 rounded-2xl border border-[#e2d6c4] bg-[#f6efe5] px-3 py-2 text-[12px]">
                 {file.file_type === "image" ? (
-                  <Image size={12} className="text-indigo-500" strokeWidth={2} />
+                  <Image size={12} className="text-[#cf5b2c]" strokeWidth={2} />
                 ) : (
-                  <FileText size={12} className="text-gray-500" strokeWidth={2} />
+                  <FileText size={12} className="text-[#8f7e69]" strokeWidth={2} />
                 )}
-                <span className="max-w-[120px] truncate text-gray-700">{file.filename}</span>
-                <span className="text-gray-400">{formatFileSize(file.size_bytes)}</span>
+                <span className="max-w-[160px] truncate text-[#56493d]">{file.filename}</span>
+                <span className="text-[#9e8f7b]">{formatFileSize(file.size_bytes)}</span>
               </div>
             ))}
           </div>
         )}
         {content && (
-          <div className="rounded-2xl rounded-tr-sm bg-gray-900 px-4 py-3 text-[13px] leading-relaxed text-white">
+          <div className="rounded-2xl rounded-tr-sm bg-[#efe4d6] px-5 py-3 text-[14px] leading-7 text-[#342c24]">
             {content}
           </div>
         )}
@@ -982,7 +1003,7 @@ function UserBubble({
           )}
         </div>
       </div>
-      <div className="mt-0.5 flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-full bg-gray-900 text-white">
+      <div className="mt-1 flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-full bg-[#efe4d6] text-[#6f5f4e]">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="h-3.5 w-3.5">
           <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
           <circle cx="12" cy="7" r="4" />
@@ -1008,14 +1029,14 @@ function AssistantBubble({
       </div>
       <div className="flex min-w-0 flex-1 flex-col items-start gap-1.5">
         <div className="flex items-center gap-2">
-          <span className="text-[10px] font-semibold text-gray-500">DocFlow</span>
+          <span className="text-[11px] font-semibold text-[#6f5c4b]">DocFlow</span>
           {durationMs != null && (
-            <span className="rounded-full bg-indigo-50 px-2 py-0.5 font-mono text-[9px] text-indigo-500">
+            <span className="rounded-full bg-[#efe4d6] px-2 py-0.5 font-mono text-[10px] text-[#cf5b2c]">
               {formatDuration(durationMs)}
             </span>
           )}
         </div>
-        <div className="max-w-full whitespace-pre-wrap rounded-2xl rounded-tl-sm bg-gray-50 border border-gray-100 border-l-2 border-l-indigo-400 px-4 py-3 text-[13px] leading-relaxed text-gray-700">
+        <div className="max-w-full whitespace-pre-wrap rounded-[26px] rounded-tl-sm border border-[#e4d7c6] bg-white px-6 py-4 text-[15px] leading-8 text-[#4e4338] shadow-[0_1px_0_rgba(128,95,55,0.04)]">
           {content || "（无内容）"}
         </div>
         {onCopy && (
@@ -1071,23 +1092,23 @@ function TaskAssistantBubble({
         </div>
         <div className="flex min-w-0 flex-1 flex-col items-start gap-2">
           <div className="flex items-center gap-2">
-            <span className="text-[10px] font-semibold text-gray-500">DocFlow</span>
+            <span className="text-[11px] font-semibold text-[#6f5c4b]">DocFlow</span>
             {durationMs != null && (
-              <span className="rounded-full bg-indigo-50 px-2 py-0.5 font-mono text-[9px] text-indigo-500">
+              <span className="rounded-full bg-[#efe4d6] px-2 py-0.5 font-mono text-[10px] text-[#cf5b2c]">
                 {formatDuration(durationMs)}
               </span>
             )}
           </div>
-          <div className="w-full rounded-2xl rounded-tl-sm border border-gray-100 bg-gray-50 px-4 py-3">
-            <div className="space-y-2 text-[13px] leading-relaxed text-gray-700">
+          <div className="w-full rounded-[24px] rounded-tl-sm border border-[#e4d7c6] bg-white px-5 py-4">
+            <div className="space-y-2 text-[13px] leading-relaxed text-[#5e5145]">
               {stages.map((stage) => {
                 const currentDone = isDoneTaskStage(task, stage);
                 const currentActive = isActiveTaskStage(task, stage);
                 const tone = currentDone
-                  ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                  ? "border-[#f0d9c9] bg-[#fbf3ec] text-[#8d6a4f]"
                   : currentActive
-                    ? "border-indigo-200 bg-indigo-50 text-indigo-700"
-                    : "border-gray-200 bg-white text-gray-400";
+                    ? "border-[#efc9b4] bg-[#fff7f1] text-[#cf5b2c]"
+                    : "border-[#e7d9c9] bg-[#f9f4ec] text-[#ad9d87]";
                 const text =
                   stage === "检索资料"
                     ? "正在为你检索资料..."
@@ -1116,21 +1137,21 @@ function TaskAssistantBubble({
       </div>
       <div className="flex min-w-0 flex-1 flex-col items-start gap-2">
         <div className="flex items-center gap-2">
-          <span className="text-[10px] font-semibold text-gray-500">DocFlow</span>
+          <span className="text-[11px] font-semibold text-[#6f5c4b]">DocFlow</span>
           {durationMs != null && (
-            <span className="rounded-full bg-indigo-50 px-2 py-0.5 font-mono text-[9px] text-indigo-500">
+            <span className="rounded-full bg-[#efe4d6] px-2 py-0.5 font-mono text-[10px] text-[#cf5b2c]">
               {formatDuration(durationMs)}
             </span>
           )}
-          <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${statusMeta.tone}`}>
+          <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${statusMeta.tone}`}>
             {statusMeta.label}
           </span>
         </div>
 
-        <div className="w-full rounded-2xl rounded-tl-sm bg-gray-50 border border-gray-100 border-l-2 border-l-indigo-400 px-4 py-3 text-[13px] leading-relaxed text-gray-700">
-          <p className="font-medium text-gray-900">{content}</p>
+        <div className="w-full rounded-[28px] rounded-tl-sm border border-[#e4d7c6] bg-white px-6 py-5 text-[15px] leading-8 text-[#5f5348] shadow-[0_1px_0_rgba(128,95,55,0.04)]">
+          <p className="font-medium text-[#2f2922]">{content}</p>
           {task.plan_display && (
-            <pre className="mt-2 whitespace-pre-wrap break-words text-[11px] leading-relaxed text-gray-500">
+            <pre className="mt-3 whitespace-pre-wrap break-words text-[12px] leading-7 text-[#8e7f6c]">
               {task.plan_display}
             </pre>
           )}
@@ -1162,8 +1183,8 @@ function TaskAssistantBubble({
                   <div className="mt-3 flex gap-2">
                     <button
                       onClick={onConfirm}
-                      className="inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-[12px] font-medium text-white transition hover:opacity-90"
-                      style={{ background: "linear-gradient(135deg, #6366f1, #8b5cf6)" }}
+                    className="inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-[12px] font-medium text-white transition hover:opacity-90"
+                      style={{ background: "#c9551f" }}
                     >
                       <CheckCircle2 size={13} />
                       确认执行
@@ -1173,7 +1194,7 @@ function TaskAssistantBubble({
                       className="inline-flex items-center gap-1.5 rounded-xl bg-white px-3 py-2 text-[12px] font-medium text-gray-600 ring-1 ring-gray-200 transition hover:bg-gray-50"
                     >
                       <X size={13} />
-                      拒绝
+                      取消
                     </button>
                   </div>
                 )}
@@ -1183,7 +1204,7 @@ function TaskAssistantBubble({
         ) : null}
 
         {task.message && (
-          <div className="w-full rounded-xl bg-gray-50 border border-gray-100 px-3 py-2 text-[12px] text-gray-600">
+          <div className="w-full rounded-2xl border border-[#e4d7c6] bg-[#f9f3ea] px-4 py-3 text-[13px] text-[#6d6050]">
             {task.message}
           </div>
         )}
@@ -1226,12 +1247,12 @@ function TaskResultPanel({
   };
 
   return (
-    <div className="w-full rounded-xl border border-gray-200 bg-white px-3 py-3">
+    <div className="w-full rounded-[24px] border border-[#e4d7c6] bg-white px-4 py-4">
       <div className="flex items-center gap-2 text-[12px] font-medium">
         {result.success ? (
           <>
-            <CheckCircle2 size={14} className="text-emerald-500" />
-            <span className="text-emerald-600">执行与校验通过</span>
+            <CheckCircle2 size={14} className="text-[#cf5b2c]" />
+            <span className="text-[#cf5b2c]">执行与校验通过</span>
           </>
         ) : (
           <>
@@ -1248,23 +1269,23 @@ function TaskResultPanel({
           {result.output_files.map((file: OutputFileRef, index) => (
             <div
               key={`${file.file_path}-${index}`}
-              className="rounded-lg border border-gray-100 bg-gray-50 px-3 py-3"
+              className="rounded-2xl border border-[#eadfce] bg-[#faf5ee] px-4 py-4"
             >
               <div className="flex items-center gap-2">
-                <FileText size={14} className="text-indigo-500" />
-                <span className="text-[12px] font-medium text-gray-800">{file.title}</span>
-                <span className="rounded-full bg-white px-1.5 py-0.5 text-[10px] text-gray-500 ring-1 ring-gray-200">
+                <FileText size={14} className="text-[#cf5b2c]" />
+                <span className="text-[13px] font-medium text-[#2f2922]">{file.title}</span>
+                <span className="rounded-full bg-white px-1.5 py-0.5 text-[10px] text-[#7a6a59] ring-1 ring-[#eadfce]">
                   {file.output_format.toUpperCase()}
                 </span>
               </div>
-              <p className="mt-2 break-all font-mono text-[10px] leading-relaxed text-gray-500">
+              <p className="mt-2 break-all font-mono text-[10px] leading-relaxed text-[#8d7f6d]">
                 {file.file_path}
               </p>
               <div className="mt-3 flex flex-wrap gap-2">
                 {sessionId && file.content_id ? (
                   <button
                     onClick={() => downloadSessionContent(sessionId, file.content_id!)}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3 py-1.5 text-[11px] font-medium text-gray-700 ring-1 ring-gray-200 transition hover:bg-gray-100"
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-white px-3 py-1.5 text-[11px] font-medium text-[#5f4f41] ring-1 ring-[#eadfce] transition hover:border-[#d8bf9c] hover:bg-[#fffaf5]"
                   >
                     <ArrowUp size={12} className="-rotate-45" />
                     下载文件
@@ -1272,7 +1293,7 @@ function TaskResultPanel({
                 ) : null}
                 <button
                   onClick={() => handleCopyPath(file.file_path)}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3 py-1.5 text-[11px] font-medium text-gray-700 ring-1 ring-gray-200 transition hover:bg-gray-100"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-white px-3 py-1.5 text-[11px] font-medium text-[#5f4f41] ring-1 ring-[#eadfce] transition hover:border-[#d8bf9c] hover:bg-[#fffaf5]"
                 >
                   <Copy size={12} />
                   {copiedPath === file.file_path ? "已复制路径" : "复制路径"}
@@ -1303,28 +1324,30 @@ function TaskResultPanel({
 
 function WelcomeScreen({ onSend }: { onSend: (text: string) => void }) {
   const suggestions = [
-    { icon: "📄", text: "帮我分析这份合同", sub: "提取关键条款和风险点" },
-    { icon: "📊", text: "把数据整理成表格", sub: "自动分类和汇总" },
-    { icon: "📑", text: "生成一份工作报告", sub: "按模板填充内容" },
-    { icon: "📽", text: "制作一个演示文稿", sub: "结构化排版" },
+    { icon: "01", text: "帮我分析这份合同", sub: "提取关键条款和风险点" },
+    { icon: "02", text: "把数据整理成表格", sub: "自动分类和汇总" },
+    { icon: "03", text: "生成一份工作报告", sub: "按模板填充内容" },
+    { icon: "04", text: "制作一个演示文稿", sub: "结构化排版" },
   ];
 
   return (
-    <div className="flex h-full flex-col items-center justify-center px-8">
+    <div className="flex h-full flex-col items-center justify-center px-8 text-[#2f2922]">
       <Logo size={56} />
-      <h1 className="mt-5 text-xl font-semibold text-gray-900">有什么可以帮你的？</h1>
-      <p className="mt-1 text-[12px] text-gray-500">上传文档或输入文字，我来帮你处理</p>
-      <div className="mt-8 grid w-full max-w-xl grid-cols-2 gap-3">
+      <h1 className="mt-5 text-[28px] font-semibold tracking-tight">开始一个文档工作流</h1>
+      <p className="mt-2 text-[14px] text-[#8f7e69]">上传文档或描述目标，我会整理资料、规划结构并生成成品。</p>
+      <div className="mt-8 grid w-full max-w-2xl grid-cols-2 gap-4">
         {suggestions.map((suggestion, index) => (
           <button
             key={index}
             onClick={() => onSend(suggestion.text)}
-            className="card card-hover flex items-start gap-3 p-4 text-left transition-all"
+            className="flex items-start gap-4 rounded-[24px] border border-[#e2d6c4] bg-white p-4 text-left transition hover:border-[#dab89a] hover:shadow-[0_8px_20px_rgba(121,84,42,0.06)]"
           >
-            <span className="mt-0.5 text-lg">{suggestion.icon}</span>
+            <span className="inline-flex rounded-full bg-[#f5eadc] px-3 py-1 font-mono text-[12px] font-semibold text-[#cf5b2c]">
+              {suggestion.icon}
+            </span>
             <div>
-              <p className="text-[12px] font-medium text-gray-800">{suggestion.text}</p>
-              <p className="mt-0.5 text-[11px] text-gray-500">{suggestion.sub}</p>
+              <p className="text-[16px] font-semibold text-[#2f2922]">{suggestion.text}</p>
+              <p className="mt-1.5 text-[13px] leading-6 text-[#857764]">{suggestion.sub}</p>
             </div>
           </button>
         ))}
@@ -1335,10 +1358,10 @@ function WelcomeScreen({ onSend }: { onSend: (text: string) => void }) {
 
 function EmptyState() {
   return (
-    <div className="flex h-full flex-col items-center justify-center text-center">
+    <div className="flex h-full flex-col items-center justify-center px-8 text-center text-[#2f2922]">
       <Logo size={56} />
-      <p className="mt-4 text-base font-semibold text-gray-900">DocFlow 办公文档助手</p>
-      <p className="mt-1 text-[12px] text-gray-500">从左侧选择一个会话，或开始新对话</p>
+      <p className="mt-4 text-[28px] font-semibold tracking-tight">DocFlow 办公文档助手</p>
+      <p className="mt-2 text-[15px] text-[#8f7e69]">从左侧选择一个会话，或开始新对话。</p>
     </div>
   );
 }

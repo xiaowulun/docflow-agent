@@ -24,11 +24,12 @@ storage/files/outputs/*
 # 测试文档
 *.docx
 *.pptx
+!templates/
+!templates/office/
+!templates/office/*.docx
+!templates/office/*.pptx
 !tests/**/*.py
 !tests/**/*.md
-
-# uv 锁文件
-uv.lock
 
 # Node / Next.js
 node_modules/
@@ -53,6 +54,7 @@ create_files/
 
 # 会话存储
 storage/sessions/
+storage/documents.json
 storage/feishu_sessions.json
 
 # 技能锁文件

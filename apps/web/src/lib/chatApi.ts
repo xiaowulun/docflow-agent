@@ -43,6 +43,7 @@ async function request<T>(
 export interface SessionSummary {
   id: string;
   title: string;
+  output_formats: string[];
 }
 
 export interface ChatFileMeta {
@@ -145,6 +146,12 @@ export interface TaskEvent {
   result?: TaskExecutionResult | null;
   message?: string | null;
   error?: string | null;
+  // 新增字段：实时进度
+  stage_timings_ms?: Record<string, number>;
+  current_step_detail?: string;
+  progress_percent?: number;
+  current_tool?: string | null;
+  error_detail?: string | null;
 }
 
 export interface ChatMessageMetadata {
@@ -152,6 +159,9 @@ export interface ChatMessageMetadata {
   task_event?: TaskEvent;
   output_files?: OutputFileRef[];
   research_artifact?: ResearchArtifact;
+  pending_file_write?: {
+    tool_calls: { id: string; name: string; arguments: any }[];
+  };
   response_ms?: number;
   processing_mode?: string;
   content_focus?: string;
@@ -352,4 +362,74 @@ export function confirmSessionTask(
       }),
     }
   );
+}
+
+/** 获取任务实时状态（轮询兜底） */
+export async function getTaskStatus(
+  sessionId: string,
+  taskId: string
+): Promise<TaskEvent | null> {
+  try {
+    return await request<TaskEvent>(
+      `${API_BASE}/chat/sessions/${sessionId}/tasks/${taskId}/status`
+    );
+  } catch {
+    return null;
+  }
+}
+
+/** SSE 流式确认执行任务 */
+export async function* confirmSessionTaskStream(
+  sessionId: string,
+  taskId: string,
+  confirmed: boolean,
+  userInput?: string
+): AsyncGenerator<StreamEvent> {
+  const res = await fetch(
+    `${API_BASE}/chat/sessions/${sessionId}/tasks/${taskId}/confirm/stream`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ confirmed, user_input: userInput }),
+    }
+  );
+
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || `请求失败 (${res.status})`);
+  }
+
+  const reader = res.body?.getReader();
+  if (!reader) throw new Error("无法读取响应流");
+
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+
+    buffer += decoder.decode(value, { stream: true });
+
+    // 按 SSE 格式分割（每个事件以 \n\n 结束）
+    const events = buffer.split("\n\n");
+    buffer = events.pop() || "";
+
+    for (const event of events) {
+      const lines = event.split("\n");
+      for (const line of lines) {
+        if (line.startsWith("data: ")) {
+          const data = line.slice(6);
+          if (data.trim()) {
+            try {
+              const parsed = JSON.parse(data) as StreamEvent;
+              yield parsed;
+            } catch (e) {
+              console.warn("SSE 解析失败:", data, e);
+            }
+          }
+        }
+      }
+    }
+  }
 }

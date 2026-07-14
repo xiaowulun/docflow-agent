@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>字体演示 - DocFlow</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=Inter:wght@400;500;600;700&family=LXGW+WenKai:wght@400;700&family=Outfit:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Sora:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: #f7f1e8;
+      color: #342c24;
+      padding: 40px;
+      max-width: 1200px;
+      margin: 0 auto;
+    }
+    h1 {
+      font-size: 28px;
+      margin-bottom: 8px;
+      color: #2f2922;
+    }
+    .subtitle {
+      font-size: 14px;
+      color: #8f7e69;
+      margin-bottom: 40px;
+    }
+    .font-card {
+      background: white;
+      border-radius: 16px;
+      padding: 32px;
+      margin-bottom: 24px;
+      border: 1px solid #e4d7c6;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.04);
+    }
+    .font-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 20px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid #efe7da;
+    }
+    .font-name {
+      font-size: 20px;
+      font-weight: 700;
+      color: #2f2922;
+    }
+    .font-badge {
+      font-size: 11px;
+      padding: 4px 12px;
+      border-radius: 20px;
+      background: #efe7da;
+      color: #7c6d5a;
+    }
+    .font-badge.current {
+      background: #cf5b2c;
+      color: white;
+    }
+    .demo-section {
+      margin-bottom: 20px;
+    }
+    .demo-label {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 1px;
+      color: #a0917b;
+      margin-bottom: 8px;
+    }
+    .demo-text {
+      font-size: 15px;
+      line-height: 1.6;
+      color: #342c24;
+    }
+    .demo-text.large {
+      font-size: 24px;
+      font-weight: 600;
+      line-height: 1.4;
+    }
+    .demo-text.medium {
+      font-size: 16px;
+      font-weight: 500;
+    }
+    .demo-text.small {
+      font-size: 13px;
+      color: #6d6050;
+    }
+    .demo-text.mono {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 13px;
+      background: #f8f2e8;
+      padding: 12px 16px;
+      border-radius: 8px;
+      color: #5f4f41;
+    }
+    .demo-bubble {
+      display: inline-block;
+      padding: 12px 20px;
+      border-radius: 18px;
+      margin-top: 8px;
+    }
+    .demo-bubble.user {
+      background: #efe4d6;
+      border-radius: 18px 18px 4px 18px;
+    }
+    .demo-bubble.ai {
+      background: #e8f5e9;
+      border-radius: 18px 18px 18px 4px;
+    }
+    .preview-row {
+      display: flex;
+      gap: 24px;
+      flex-wrap: wrap;
+    }
+    .preview-col {
+      flex: 1;
+      min-width: 300px;
+    }
+    .current-tag {
+      display: inline-block;
+      background: #cf5b2c;
+      color: white;
+      font-size: 10px;
+      padding: 2px 8px;
+      border-radius: 10px;
+      margin-left: 8px;
+      vertical-align: middle;
+    }
+  </style>
+</head>
+<body>
+  <h1>🔤 字体演示对比</h1>
+  <p class="subtitle">选择最适合 DocFlow 的字体方案</p>
+
+  <!-- Plus Jakarta Sans -->
+  <div class="font-card">
+    <div class="font-header">
+      <div>
+        <span class="font-name" style="font-family: 'Plus Jakarta Sans', sans-serif;">Plus Jakarta Sans</span>
+        <span class="current-tag">当前使用</span>
+      </div>
+      <span class="font-badge">现代几何</span>
+    </div>
+    <div style="font-family: 'Plus Jakarta Sans', 'LXGW WenKai', sans-serif;">
+      <div class="demo-section">
+        <div class="demo-label">标题展示</div>
+        <div class="demo-text large">DocFlow 智能文档工作台</div>
+      </div>
+      <div class="demo-section">
+        <div class="demo-label">正文展示</div>
+        <div class="demo-text">这是一段测试文字，用于展示 Plus Jakarta Sans 字体的效果。这个字体具有几何感强、现代时尚的特点，非常适合科技产品。</div>
+      </div>
+      <div class="demo-section">
+        <div class="demo-label">对话气泡</div>
+        <div class="demo-bubble user">帮我生成一份Q3财务报告</div>
+        <div class="demo-bubble ai">好的，我将为您分析 sales_data_q3.xlsx 文件，生成包含区域对比图表的财务报告。</div>
+      </div>
+      <div class="demo-section">
+        <div class="demo-label">小字展示</div>
+        <div class="demo-text small">v0.1.1 · 办公文档工作台 · 2847 条记录已处理</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- DM Sans -->
+  <div class="font-card">
+    <div class="font-header">
+      <span class="font-name" style="font-family: 'DM Sans', sans-serif;">DM Sans</span>
+      <span class="font-badge">圆润温暖</span>
+    </div>
+    <div style="font-family: 'DM Sans', 'LXGW WenKai', sans-serif;">
+      <div class="demo-section">
+        <div class="demo-label">标题展示</div>
+        <div class="demo-text large">DocFlow 智能文档工作台</div>
+      </div>
+      <div class="demo-section">
+        <div class="demo-label">正文展示</div>
+        <div class="demo-text">这是一段测试文字，用于展示 DM Sans 字体的效果。这个字体圆润温暖，有亲和力，适合需要友好感的产品。</div>
+      </div>
+      <div class="demo-section">
+        <div class="demo-label">对话气泡</div>
+        <div class="demo-bubble user">帮我生成一份Q3财务报告</div>
+        <div class="demo-bubble ai">好的，我将为您分析 sales_data_q3.xlsx 文件，生成包含区域对比图表的财务报告。</div>
+      </div>
+      <div class="demo-section">
+        <div class="demo-label">小字展示</div>
+        <div class="demo-text small">v0.1.1 · 办公文档工作台 · 2847 条记录已处理</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Outfit -->
+  <div class="font-card">
+    <div class="font-header">
+      <span class="font-name" style="font-family: 'Outfit', sans-serif;">Outfit</span>
+      <span class="font-badge">优雅流畅</span>
+    </div>
+    <div style="font-family: 'Outfit', 'LXGW WenKai', sans-serif;">
+      <div class="demo-section">
+        <div class="demo-label">标题展示</div>
+        <div class="demo-text large">DocFlow 智能文档工作台</div>
+      </div>
+      <div class="demo-section">
+        <div class="demo-label">正文展示</div>
+        <div class="demo-text">这是一段测试文字，用于展示 Outfit 字体的效果。这个字体优雅流畅，具有现代感，适合高端产品设计。</div>
+      </div>
+      <div class="demo-section">
+        <div class="demo-label">对话气泡</div>
+        <div class="demo-bubble user">帮我生成一份Q3财务报告</div>
+        <div class="demo-bubble ai">好的，我将为您分析 sales_data_q3.xlsx 文件，生成包含区域对比图表的财务报告。</div>
+      </div>
+      <div class="demo-section">
+        <div class="demo-label">小字展示</div>
+        <div class="demo-text small">v0.1.1 · 办公文档工作台 · 2847 条记录已处理</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Space Grotesk -->
+  <div class="font-card">
+    <div class="font-header">
+      <span class="font-name" style="font-family: 'Space Grotesk', sans-serif;">Space Grotesk</span>
+      <span class="font-badge">科技独特</span>
+    </div>
+    <div style="font-family: 'Space Grotesk', 'LXGW WenKai', sans-serif;">
+      <div class="demo-section">
+        <div class="demo-label">标题展示</div>
+        <div class="demo-text large">DocFlow 智能文档工作台</div>
+      </div>
+      <div class="demo-section">
+        <div class="demo-label">正文展示</div>
+        <div class="demo-text">这是一段测试文字，用于展示 Space Grotesk 字体的效果。这个字体科技感强，独特有个性，适合创新类产品。</div>
+      </div>
+      <div class="demo-section">
+        <div class="demo-label">对话气泡</div>
+        <div class="demo-bubble user">帮我生成一份Q3财务报告</div>
+        <div class="demo-bubble ai">好的，我将为您分析 sales_data_q3.xlsx 文件，生成包含区域对比图表的财务报告。</div>
+      </div>
+      <div class="demo-section">
+        <div class="demo-label">小字展示</div>
+        <div class="demo-text small">v0.1.1 · 办公文档工作台 · 2847 条记录已处理</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Sora -->
+  <div class="font-card">
+    <div class="font-header">
+      <span class="font-name" style="font-family: 'Sora', sans-serif;">Sora</span>
+      <span class="font-badge">简洁现代</span>
+    </div>
+    <div style="font-family: 'Sora', 'LXGW WenKai', sans-serif;">
+      <div class="demo-section">
+        <div class="demo-label">标题展示</div>
+        <div class="demo-text large">DocFlow 智能文档工作台</div>
+      </div>
+      <div class="demo-section">
+        <div class="demo-label">正文展示</div>
+        <div class="demo-text">这是一段测试文字，用于展示 Sora 字体的效果。这个字体简洁现代，清晰易读，适合各类产品。</div>
+      </div>
+      <div class="demo-section">
+        <div class="demo-label">对话气泡</div>
+        <div class="demo-bubble user">帮我生成一份Q3财务报告</div>
+        <div class="demo-bubble ai">好的，我将为您分析 sales_data_q3.xlsx 文件，生成包含区域对比图表的财务报告。</div>
+      </div>
+      <div class="demo-section">
+        <div class="demo-label">小字展示</div>
+        <div class="demo-text small">v0.1.1 · 办公文档工作台 · 2847 条记录已处理</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Inter (原来的) -->
+  <div class="font-card">
+    <div class="font-header">
+      <span class="font-name" style="font-family: 'Inter', sans-serif;">Inter</span>
+      <span class="font-badge">经典通用</span>
+    </div>
+    <div style="font-family: 'Inter', 'LXGW WenKai', sans-serif;">
+      <div class="demo-section">
+        <div class="demo-label">标题展示</div>
+        <div class="demo-text large">DocFlow 智能文档工作台</div>
+      </div>
+      <div class="demo-section">
+        <div class="demo-label">正文展示</div>
+        <div class="demo-text">这是一段测试文字，用于展示 Inter 字体的效果。这是之前使用的字体，经典通用，清晰度高。</div>
+      </div>
+      <div class="demo-section">
+        <div class="demo-label">对话气泡</div>
+        <div class="demo-bubble user">帮我生成一份Q3财务报告</div>
+        <div class="demo-bubble ai">好的，我将为您分析 sales_data_q3.xlsx 文件，生成包含区域对比图表的财务报告。</div>
+      </div>
+      <div class="demo-section">
+        <div class="demo-label">小字展示</div>
+        <div class="demo-text small">v0.1.1 · 办公文档工作台 · 2847 条记录已处理</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- LXGW WenKai 单独展示 -->
+  <div class="font-card">
+    <div class="font-header">
+      <span class="font-name" style="font-family: 'LXGW WenKai', serif;">霞鹜文楷 LXGW WenKai</span>
+      <span class="font-badge current">中文搭配</span>
+    </div>
+    <div style="font-family: 'LXGW WenKai', serif;">
+      <div class="demo-section">
+        <div class="demo-label">标题展示</div>
+        <div class="demo-text large">智能文档工作台</div>
+      </div>
+      <div class="demo-section">
+        <div class="demo-label">正文展示</div>
+        <div class="demo-text">这是一段中文测试文字，用于展示霞鹜文楷字体的效果。这个字体文艺清新，具有人文气息，非常适合中文内容展示。</div>
+      </div>
+      <div class="demo-section">
+        <div class="demo-label">对话气泡</div>
+        <div class="demo-bubble user">帮我生成一份Q3财务报告</div>
+        <div class="demo-bubble ai">好的，我将为您分析销售数据文件，生成包含区域对比图表的财务报告。</div>
+      </div>
+      <div class="demo-section">
+        <div class="demo-label">小字展示</div>
+        <div class="demo-text small">版本 0.1.1 · 办公文档工作台 · 已处理 2847 条记录</div>
+      </div>
+    </div>
+  </div>
+
+  <div style="text-align: center; margin-top: 40px; padding: 20px; color: #8f7e69; font-size: 13px;">
+    <p>刷新页面可重新加载字体</p>
+    <p style="margin-top: 8px;">当前使用: Plus Jakarta Sans + 霞鹜文楷</p>
+  </div>
+</body>
+</html>

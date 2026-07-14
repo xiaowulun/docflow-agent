@@ -299,58 +299,6 @@ OFFICECLI_SCHEMAS = [
             },
         },
     },
-    # 驻留模式
-    {
-        "type": "function",
-        "function": {
-            "name": "office_open",
-            "description": "打开文档并保持在内存中（驻留模式），后续操作更快。使用完毕后必须调用 office_close。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "file_path": {
-                        "type": "string",
-                        "description": "Office 文件路径。",
-                    }
-                },
-                "required": ["file_path"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "office_close",
-            "description": "关闭驻留的文档，将内存中的更改刷新到磁盘并释放文件。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "file_path": {
-                        "type": "string",
-                        "description": "Office 文件路径。",
-                    }
-                },
-                "required": ["file_path"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "office_save",
-            "description": "将内存中的更改刷新到磁盘，但保持驻留模式继续运行。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "file_path": {
-                        "type": "string",
-                        "description": "Office 文件路径。",
-                    }
-                },
-                "required": ["file_path"],
-            },
-        },
-    },
 ]
 
 
@@ -539,7 +487,7 @@ def _batch_schema(fmt: str, ext: str) -> dict:
     }
 
 
-# 添加 move/swap/raw/raw_set/validate/batch schema
+# 添加 move/swap/validate/batch schema
 OFFICECLI_SCHEMAS.extend([
     _move_schema("docx", "docx"),
     _move_schema("xlsx", "xlsx"),
@@ -547,12 +495,6 @@ OFFICECLI_SCHEMAS.extend([
     _swap_schema("docx", "docx"),
     _swap_schema("xlsx", "xlsx"),
     _swap_schema("pptx", "pptx"),
-    _raw_schema("docx", "docx"),
-    _raw_schema("xlsx", "xlsx"),
-    _raw_schema("pptx", "pptx"),
-    _raw_set_schema("docx", "docx"),
-    _raw_set_schema("xlsx", "xlsx"),
-    _raw_set_schema("pptx", "pptx"),
     _validate_schema("docx", "docx"),
     _validate_schema("xlsx", "xlsx"),
     _validate_schema("pptx", "pptx"),

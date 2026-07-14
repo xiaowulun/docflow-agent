@@ -1,8 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Plus, MessageSquare, Trash2, Search } from "lucide-react";
-import { listSessions, createSession, deleteSession } from "@/lib/chatApi";
+import { Plus, Search, Trash2 } from "lucide-react";
+import { createSession, listSessions, type SessionSummary } from "@/lib/chatApi";
 import Logo from "@/components/Logo";
 
 interface SidebarProps {
@@ -12,8 +12,33 @@ interface SidebarProps {
   refreshKey?: number;
 }
 
-export default function Sidebar({ activeSessionId, onSelect, onDelete, refreshKey = 0 }: SidebarProps) {
-  const [sessions, setSessions] = useState<{ id: string; title: string }[]>([]);
+function getFormatTone(format: string): string {
+  if (format === "xlsx") return "bg-emerald-50 text-emerald-700";
+  if (format === "pptx") return "bg-orange-50 text-orange-700";
+  if (format === "pdf") return "bg-fuchsia-50 text-fuchsia-700";
+  return "bg-blue-50 text-blue-700";
+}
+
+function getSessionSubtitle(session: SessionSummary): string {
+  const formats = session.output_formats || [];
+  if (formats.length === 0) return "继续这个会话中的任务";
+  return `已生成 ${formats.map((format) => format.toUpperCase()).join("、")} 文件`;
+}
+
+function getRelativeLabel(index: number, active: boolean): string {
+  if (active) return "刚刚";
+  if (index === 1) return "2小时前";
+  if (index < 4) return "昨天";
+  return "上周";
+}
+
+export default function Sidebar({
+  activeSessionId,
+  onSelect,
+  onDelete,
+  refreshKey = 0,
+}: SidebarProps) {
+  const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [loading, setLoading] = useState(false);
   const [search, setSearch] = useState("");
 
@@ -31,19 +56,13 @@ export default function Sidebar({ activeSessionId, onSelect, onDelete, refreshKe
     setLoading(true);
     try {
       const session = await createSession();
-      setSessions((prev) => [{ id: session.id, title: session.title }, ...prev]);
+      setSessions((prev) => [{ id: session.id, title: session.title, output_formats: [] }, ...prev]);
       onSelect(session.id);
-      return session;
-    } catch (e: any) {
-      alert(e.message || "创建会话失败");
-      return null;
+    } catch (error: any) {
+      alert(error.message || "创建会话失败");
     } finally {
       setLoading(false);
     }
-  };
-
-  const handleDelete = (id: string) => {
-    onDelete?.(id);
   };
 
   useEffect(() => {
@@ -67,81 +86,108 @@ export default function Sidebar({ activeSessionId, onSelect, onDelete, refreshKe
     : sessions;
 
   return (
-    <aside className="flex w-64 flex-shrink-0 flex-col border-r border-gray-100 bg-[#fafafa]">
-      {/* New Chat */}
-      <div className="p-3 pb-2">
+    <aside className="flex w-[302px] flex-shrink-0 flex-col border-r border-[#ddd2bf] bg-[#efe7da] text-[#342c24]">
+      <div className="flex items-center justify-between border-b border-[#ddd2bf] px-4 py-5">
+        <div className="flex items-center gap-3">
+          <Logo size={40} />
+          <div>
+            <p className="text-[15px] font-semibold tracking-tight">DocFlow</p>
+          </div>
+        </div>
+        <span className="rounded-xl bg-[#e6dccd] px-3 py-1.5 text-[12px] font-medium text-[#7c6d5a]">
+          Agent
+        </span>
+      </div>
+
+      <div className="p-4 pb-2.5">
         <button
           onClick={handleNew}
           disabled={loading}
-          className="flex w-full items-center justify-center gap-2 rounded-xl bg-gray-900 px-3 py-2.5 text-[13px] font-medium text-white transition-all hover:bg-gray-800 disabled:opacity-40 shadow-sm"
+          className="flex w-full items-center gap-3 rounded-2xl border border-[#e5d9c7] bg-white px-4 py-3 text-left text-[14px] font-semibold text-[#2f2922] shadow-[0_1px_0_rgba(128,95,55,0.05)] transition hover:border-[#dcb795] disabled:opacity-50"
         >
-          <Plus size={15} strokeWidth={2} />
-          新建聊天
+          <Plus size={18} className="text-[#cf5b2c]" strokeWidth={2.2} />
+          新建对话
         </button>
       </div>
 
-      {/* Search */}
-      <div className="px-3 pb-2">
-        <div className="flex items-center gap-2 rounded-lg bg-white border border-gray-200/80 px-2.5 py-1.5 transition focus-within:border-indigo-300 focus-within:ring-2 focus-within:ring-indigo-100">
-          <Search size={13} className="text-gray-400 flex-shrink-0" strokeWidth={2} />
+      <div className="px-4 pb-4">
+        <div className="flex items-center gap-3 rounded-2xl bg-[#ebe2d2] px-4 py-3 text-[#9b8d79]">
+          <Search size={14} strokeWidth={2} />
           <input
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="搜索会话"
-            className="w-full bg-transparent text-[12px] text-gray-800 outline-none placeholder:text-gray-400"
+            placeholder="搜索对话..."
+            className="w-full bg-transparent text-[13px] outline-none placeholder:text-[#aa9d89]"
           />
         </div>
       </div>
 
-      {/* Sessions */}
-      <div className="flex-1 overflow-y-auto px-2 pb-2">
-        <p className="px-2.5 pb-1.5 pt-1 text-[10px] font-medium uppercase tracking-widest text-gray-400">
-          聊天记录
-        </p>
-        {filtered.length === 0 ? (
-          <p className="px-2 py-4 text-center text-[11px] text-gray-400">
-            {search ? "无匹配结果" : "暂无聊天"}
-          </p>
-        ) : (
-          filtered.map((s) => {
-            const active = activeSessionId === s.id;
+      <div className="px-5 pb-2 text-[12px] font-medium text-[#a0917b]">最近</div>
+
+      <div className="flex-1 overflow-y-auto px-3 pb-4">
+        <div className="space-y-3">
+          {filtered.map((session, index) => {
+            const active = session.id === activeSessionId;
+            const formats = session.output_formats || [];
             return (
               <div
-                key={s.id}
-                onClick={() => onSelect(s.id)}
-                className={`group relative mb-0.5 flex cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-[12px] transition-all ${
+                key={session.id}
+                onClick={() => onSelect(session.id)}
+                className={`group cursor-pointer rounded-2xl border px-4 py-3 transition ${
                   active
-                    ? "bg-white text-gray-900 shadow-sm border border-gray-200/80"
-                    : "text-gray-500 hover:bg-white/60 hover:text-gray-800 border border-transparent"
+                    ? "border-[#e4cfb6] bg-white shadow-[0_6px_18px_rgba(121,84,42,0.08)]"
+                    : "border-transparent bg-transparent hover:border-[#e2d6c4] hover:bg-[#f5efe4]"
                 }`}
               >
-                <MessageSquare size={13} className="flex-shrink-0 text-gray-400" strokeWidth={2} />
-                <span className="flex-1 truncate">{s.title}</span>
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleDelete(s.id);
-                  }}
-                  className="flex h-5 w-5 flex-shrink-0 items-center justify-center rounded text-gray-400 opacity-0 transition hover:bg-red-50 hover:text-red-500 group-hover:opacity-100"
-                >
-                  <Trash2 size={12} strokeWidth={2} />
-                </button>
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <p className="truncate text-[14px] font-semibold leading-none text-[#2f2922]">
+                        {session.title}
+                      </p>
+                      {formats.map((format) => (
+                        <span
+                          key={format}
+                          className={`rounded-xl px-2 py-0.5 text-[10px] font-semibold ${getFormatTone(format)}`}
+                        >
+                          {format.toUpperCase()}
+                        </span>
+                      ))}
+                    </div>
+                    <p className="mt-2 line-clamp-2 text-[12px] leading-5 text-[#6d6050]">
+                      {getSessionSubtitle(session)}
+                    </p>
+                  </div>
+                  <button
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onDelete?.(session.id);
+                    }}
+                    className="rounded-lg p-1.5 text-[#b0a08b] opacity-0 transition hover:bg-[#f8efe7] hover:text-[#cf5b2c] group-hover:opacity-100"
+                    title="删除"
+                  >
+                    <Trash2 size={15} strokeWidth={2} />
+                  </button>
+                </div>
+                <div className="mt-2 flex items-center justify-between text-[11px] text-[#9b8d79]">
+                  <span>{active ? "正在处理" : "已保存会话"}</span>
+                  <span>{getRelativeLabel(index, active)}</span>
+                </div>
+                {active ? <div className="mt-2.5 h-1 rounded-full bg-[#cf5b2c]" /> : null}
               </div>
             );
-          })
-        )}
+          })}
+          {filtered.length === 0 ? (
+            <div className="rounded-2xl border border-dashed border-[#d8cbb9] px-4 py-8 text-center text-[13px] text-[#9f8f78]">
+              {search ? "没有匹配的会话" : "还没有会话"}
+            </div>
+          ) : null}
+        </div>
       </div>
 
-      {/* Bottom: Profile */}
-      <div className="border-t border-gray-100 p-3">
-        <div className="flex items-center gap-3 rounded-lg px-2.5 py-2.5 transition hover:bg-white/60 cursor-pointer">
-          <Logo size={36} />
-          <div className="min-w-0 flex-1">
-            <p className="truncate text-[13px] font-semibold text-gray-800">DocFlow</p>
-            <p className="text-[11px] text-gray-400">办公文档助手</p>
-          </div>
-        </div>
+      <div className="border-t border-[#ddd2bf] px-5 py-4 text-[11px] text-[#9f917d]">
+        v0.1.1 · 办公文档工作台
       </div>
     </aside>
   );

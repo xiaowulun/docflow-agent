@@ -12,16 +12,65 @@ Office task runner.
 from __future__ import annotations
 
 import json
+from collections.abc import Generator
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Generator
+from typing import Any
 
 from packages.schemas.conversation import Message, Session, SessionStatus
+from packages.schemas.document_job import (
+    DocumentArtifact,
+    DocumentFormat,
+    DocumentJob,
+    DocumentJobStatus,
+    DocumentPlan,
+)
 
 
 class OfficeTaskRunner:
     def __init__(self, owner: Any):
         self._owner = owner
+
+    @staticmethod
+    def _document_format(doc_kind: str) -> DocumentFormat:
+        return DocumentFormat.PPTX if doc_kind == "ppt" else DocumentFormat.DOCX
+
+    @staticmethod
+    def _compose_tool_name(doc_kind: str) -> str:
+        return (
+            "create_presentation_from_outline"
+            if doc_kind == "ppt"
+            else "render_document_template"
+        )
+
+    def _document_job_from_payload(
+        self,
+        payload: dict,
+        *,
+        session_id: str | None = None,
+    ) -> DocumentJob:
+        serialized = payload.get("document_job")
+        if isinstance(serialized, dict):
+            return DocumentJob.model_validate(serialized)
+
+        # Backward compatibility for pending messages created before DocumentJob.
+        doc_kind = str(payload.get("doc_kind") or "docx")
+        topic = str(payload.get("topic") or "未命名文档")
+        return DocumentJob(
+            job_id=f"office_{doc_kind}_{topic}",
+            session_id=session_id,
+            user_input=str(payload.get("user_input") or ""),
+            topic=topic,
+            output_format=self._document_format(doc_kind),
+            focus=str(payload.get("focus") or "overview"),
+            status=DocumentJobStatus.AWAITING_CONFIRMATION,
+            plan=DocumentPlan(
+                summary=str(payload.get("plan_display") or ""),
+                compose_tool=self._compose_tool_name(doc_kind),
+                compose_payload=dict(payload.get("compose_payload") or {}),
+                evidence_summary=dict(payload.get("research_summary") or {}),
+            ),
+        )
 
     def build_office_task_event(
         self,
@@ -34,6 +83,7 @@ class OfficeTaskRunner:
         plan_display: str = "",
         user_input: str = "",
         research_summary: dict | None = None,
+        job_id: str | None = None,
     ) -> dict:
         noun = "PPT" if doc_kind == "ppt" else "Word 报告"
         compose_label = "生成演示文稿" if doc_kind == "ppt" else "生成文档成品"
@@ -56,7 +106,7 @@ class OfficeTaskRunner:
             },
         ]
         return {
-            "task_id": f"office_{doc_kind}_{topic}",
+            "task_id": job_id or f"office_{doc_kind}_{topic}",
             "status": "done",
             "task_type": f"{focus_label}{noun}",
             "message": f"已完成主题确认、外部资料检索、结构整理与 {noun} 成品生成。",
@@ -97,6 +147,7 @@ class OfficeTaskRunner:
         user_input: str = "",
         compose_payload: dict | None = None,
         research_summary: dict | None = None,
+        job_id: str | None = None,
     ) -> dict:
         noun = "PPT" if doc_kind == "ppt" else "Word 报告"
         compose_label = "生成演示文稿" if doc_kind == "ppt" else "生成文档成品"
@@ -129,7 +180,7 @@ class OfficeTaskRunner:
             ],
         }
         return {
-            "task_id": f"office_{doc_kind}_{topic}",
+            "task_id": job_id or f"office_{doc_kind}_{topic}",
             "status": status,
             "task_type": f"{focus_label}{noun}",
             "message": message,
@@ -155,6 +206,7 @@ class OfficeTaskRunner:
         user_input: str = "",
         compose_payload: dict | None = None,
         research_summary: dict | None = None,
+        job_id: str | None = None,
     ) -> dict:
         noun = "PPT" if doc_kind == "ppt" else "Word 文档"
         messages = {
@@ -180,7 +232,7 @@ class OfficeTaskRunner:
             steps.append({"label": labels[item], "status": state})
 
         return {
-            "task_id": f"office_{doc_kind}_{topic}",
+            "task_id": job_id or f"office_{doc_kind}_{topic}",
             "status": "executing" if stage == "compose" else "analyzing",
             "task_type": noun,
             "message": messages.get(stage, "处理中..."),
@@ -236,6 +288,19 @@ class OfficeTaskRunner:
     ) -> Message:
         noun = "PPT" if doc_kind == "ppt" else "Word 报告"
         focus_label = "研究型" if focus == "research" else "资料增强型"
+        document_job = DocumentJob(
+            user_input=user_input,
+            topic=topic,
+            output_format=self._document_format(doc_kind),
+            focus=focus,
+            plan=DocumentPlan(
+                summary=plan_display,
+                compose_tool=self._compose_tool_name(doc_kind),
+                compose_payload=compose_payload,
+                evidence_summary=research_summary,
+            ),
+        )
+        document_job.transition(DocumentJobStatus.AWAITING_CONFIRMATION)
         confirmation_request = self._owner._build_office_confirmation_request(
             doc_kind,
             topic,
@@ -244,7 +309,7 @@ class OfficeTaskRunner:
             plan_display,
         )
         task_event = {
-            "task_id": f"office_{doc_kind}_{topic}",
+            "task_id": document_job.job_id,
             "status": "awaiting_confirm",
             "task_type": f"{focus_label}{noun}",
             "message": f"已完成资料检索和结构规划，等待你确认后生成 {noun} 文件。",
@@ -283,7 +348,9 @@ class OfficeTaskRunner:
                     "plan_display": plan_display,
                     "stage_timings_ms": stage_timings_ms,
                     "research_summary": research_summary,
+                    "document_job": document_job.model_dump(mode="json"),
                 },
+                "document_job": document_job.model_dump(mode="json"),
             },
         )
 
@@ -302,7 +369,9 @@ class OfficeTaskRunner:
         plan_display = str(payload.get("plan_display") or "")
         stage_timings_ms = dict(payload.get("stage_timings_ms") or {})
         research_summary = dict(payload.get("research_summary") or {})
-        compose_tool_name = "compose_pptx_presentation" if doc_kind == "ppt" else "compose_docx_report"
+        document_job = self._document_job_from_payload(payload, session_id=session.id)
+        document_job.transition(DocumentJobStatus.GENERATING)
+        compose_tool_name = document_job.plan.compose_tool
         compose_started_at = perf_counter()
         compose_results = self._owner._execute_logged_tool_batch(
             session,
@@ -325,7 +394,9 @@ class OfficeTaskRunner:
                 user_input=user_input,
                 compose_payload=compose_payload,
                 research_summary=research_summary,
+                job_id=document_job.job_id,
             )
+            document_job.transition(DocumentJobStatus.FAILED, error=str(tool_result["error"]))
             return Message(
                 role="assistant",
                 content=f"{'PPT' if doc_kind == 'ppt' else 'Word 报告'}生成失败：{tool_result['error']}",
@@ -334,6 +405,7 @@ class OfficeTaskRunner:
                     "processing_mode": f"evidence_{doc_kind}",
                     "content_focus": focus,
                     "task_event": task_event,
+                    "document_job": document_job.model_dump(mode="json"),
                 },
             )
 
@@ -347,10 +419,22 @@ class OfficeTaskRunner:
             plan_display=plan_display,
             user_input=user_input,
             research_summary=research_summary,
+            job_id=document_job.job_id,
         )
         output_files = self.build_output_file_ref(tool_result, file_path)
         if output_files:
             task_event["result"]["output_files"] = output_files
+            for output_file in output_files:
+                document_job.add_artifact(
+                    DocumentArtifact(
+                        title=str(output_file["title"]),
+                        file_path=str(output_file["file_path"]),
+                        output_format=document_job.output_format,
+                        content_id=output_file.get("content_id"),
+                    )
+                )
+        document_job.transition(DocumentJobStatus.VALIDATING)
+        document_job.transition(DocumentJobStatus.COMPLETED)
 
         focus_label = "研究型" if focus == "research" else "资料增强型"
         if doc_kind == "ppt":
@@ -368,6 +452,7 @@ class OfficeTaskRunner:
                 "content_focus": focus,
                 "stage_timings_ms": total_stage_timings,
                 "task_event": task_event,
+                "document_job": document_job.model_dump(mode="json"),
                 **({"output_files": output_files} if output_files else {}),
             },
         )
@@ -387,8 +472,10 @@ class OfficeTaskRunner:
         research_summary = dict(payload.get("research_summary") or {})
         noun = "PPT" if doc_kind == "ppt" else "Word 报告"
         focus_label = "研究型" if focus == "research" else "资料增强型"
+        document_job = self._document_job_from_payload(payload)
+        document_job.transition(DocumentJobStatus.CANCELLED)
         task_event = {
-            "task_id": f"office_{doc_kind}_{topic}",
+            "task_id": document_job.job_id,
             "status": "rejected",
             "task_type": f"{focus_label}{noun}",
             "message": f"已按你的要求停止生成 {noun} 文件。",
@@ -415,6 +502,7 @@ class OfficeTaskRunner:
                 "processing_mode": f"evidence_{doc_kind}",
                 "content_focus": focus,
                 "task_event": task_event,
+                "document_job": document_job.model_dump(mode="json"),
             },
         )
 
@@ -584,8 +672,7 @@ class OfficeTaskRunner:
         user_input = str(payload.get("user_input") or "")
         compose_payload = dict(payload.get("compose_payload") or {})
         research_summary = dict(payload.get("research_summary") or {})
-        plan_display = str(payload.get("plan_display") or "")
-        noun = "PPT" if doc_kind == "ppt" else "Word 报告"
+        document_job = self._document_job_from_payload(payload, session_id=session.id)
         executing_event = self.build_progress_event(
             doc_kind,
             topic,
@@ -594,6 +681,7 @@ class OfficeTaskRunner:
             user_input=user_input,
             compose_payload=compose_payload,
             research_summary=research_summary,
+            job_id=document_job.job_id,
         )
         yield f"\0TASK_EVENT:{json.dumps(executing_event, ensure_ascii=False)}\0"
         compose_message_start = len(session.messages)

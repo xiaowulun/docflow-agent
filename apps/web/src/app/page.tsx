@@ -60,7 +60,7 @@ export default function Home() {
   );
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-white text-gray-800">
+    <div className="flex h-screen w-screen overflow-hidden bg-[#f7f1e8] text-[#342c24]">
       <Sidebar
         activeSessionId={activeSessionId}
         onSelect={setActiveSessionId}

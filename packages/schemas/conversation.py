@@ -85,6 +85,8 @@ class Session(BaseModel):
     tools: list[ToolInfo] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=datetime.now)
     updated_at: datetime = Field(default_factory=datetime.now)
+    context_summary: str = ""
+    context_summary_up_to: int = 0
 
     def touch(self) -> None:
         """更新时间戳"""

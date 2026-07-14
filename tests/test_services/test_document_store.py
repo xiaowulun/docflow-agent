@@ -57,31 +57,42 @@ def test_upsert_file_document_updates_same_path(tmp_path):
     assert store.get(first.id).content == "v2"
 
 
-def test_office_wrapper_syncs_created_file_into_document_store(tmp_path, monkeypatch):
+def test_template_render_syncs_created_file_into_document_store(tmp_path, monkeypatch):
     storage_path = tmp_path / "documents.json"
     store = DocumentStore(storage_path=storage_path)
 
     monkeypatch.setattr(builtin, "get_document_store", lambda: store)
+    template_path = tmp_path / "report_template.docx"
+    template_path.touch()
+    monkeypatch.setitem(
+        builtin._DOCUMENT_TEMPLATES,
+        "store_test_template",
+        {
+            "title": "测试报告",
+            "description": "测试用模板",
+            "path": template_path,
+            "fields": ["title"],
+        },
+    )
+    monkeypatch.setattr(type(builtin.settings), "output_dir", property(lambda _self: tmp_path))
+    monkeypatch.setattr(builtin, "merge_document", lambda *_args, **_kwargs: {"success": True})
     monkeypatch.setattr(
         builtin,
         "view_docx",
-        lambda file_path, mode="text": {"success": True, "data": "generated body"},
+        lambda file_path, mode="outline": {"success": True, "data": {"paragraphs": 0}},
     )
-
-    def fake_create(path: str):
-        return {"success": True, "data": f"Created: {path}"}
-
-    wrapped = builtin._wrap_office_tool(fake_create, path_param="path")
-    target_path = tmp_path / "brief.docx"
 
     token = builtin.set_current_session_id("session-1")
     try:
-        wrapped(path=str(target_path))
+        result = builtin.render_document_template(
+            "store_test_template",
+            {"title": "brief"},
+        )
     finally:
         builtin.reset_current_session_id(token)
 
     documents = store.list_by_session("session-1")
     assert len(documents) == 1
     assert documents[0].title == "brief"
-    assert documents[0].content == "generated body"
-    assert documents[0].file_path == str(Path(target_path).resolve())
+    assert documents[0].content_type == "generated_file"
+    assert documents[0].file_path == str(Path(result["file_path"]).resolve())

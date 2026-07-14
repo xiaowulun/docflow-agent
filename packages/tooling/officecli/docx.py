@@ -24,6 +24,12 @@ def create_docx(path: str) -> dict[str, Any]:
     return run_officecli(["create", path])
 
 
+@ToolRegistry.register("save_docx")
+def save_docx(file_path: str) -> dict[str, Any]:
+    """Flush an OfficeCLI resident Word document to disk."""
+    return run_officecli(["save", file_path])
+
+
 @ToolRegistry.register("view_docx")
 def view_docx(file_path: str, mode: str = "outline") -> dict[str, Any]:
     """
@@ -264,7 +270,8 @@ def batch_docx(file_path: str, commands: list[dict[str, Any]]) -> dict[str, Any]
     Args:
         file_path: Word 文件路径。
         commands: 命令列表，每个命令是一个字典，包含 command 字段和其他参数。
-                  例如：[{"command": "add", "parent": "/body", "type": "paragraph", "props": {"text": "Hello"}}]
+                  例如：[{"command": "add", "parent": "/body", "type": "paragraph",
+                  "props": {"text": "Hello"}}]
 
     Returns:
         批量操作结果。

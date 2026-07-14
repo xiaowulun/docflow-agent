@@ -11,6 +11,7 @@ dependencies = [
 
     # LLM（兼容 OpenAI 接口）
     "openai>=1.30",
+    "tavily-python>=0.5",
 
     # 文档处理
     "python-docx>=1.1",

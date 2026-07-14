@@ -5,6 +5,7 @@
 """
 
 import json
+import re
 from pathlib import Path
 from time import perf_counter
 
@@ -14,8 +15,8 @@ from pydantic import BaseModel
 
 from apps.api.app.services.document_store import get_document_store
 from apps.api.app.services.file_store import get_file_store
-from apps.api.app.services.session_task_view import build_session_tasks
 from apps.api.app.services.session_store import get_session_store
+from apps.api.app.services.session_task_view import build_session_tasks
 from apps.api.app.services.task_service import get_task_service
 from config import settings
 from packages.agent_core.conversation import ConversationAgent
@@ -75,10 +76,33 @@ async def create_session(req: CreateSessionRequest | None = None):
 
 @router.get("/sessions")
 async def list_sessions():
-    """会话列表（左侧栏用，只返回 id 和 title）"""
+    """会话列表，标签只基于已实际生成的输出文件。"""
     store = get_session_store()
+    document_store = get_document_store()
     sessions = store.list_all()
-    return [{"id": s.id, "title": s.title} for s in sessions]
+    return [
+        {
+            "id": session.id,
+            "title": session.title,
+            "output_formats": _session_output_formats(session, document_store),
+        }
+        for session in sessions
+    ]
+
+
+def _session_output_formats(session: Session, document_store) -> list[str]:
+    """Use artifacts, not user wording, as the source of sidebar file tags."""
+    formats = {
+        str(item.output_format).lower()
+        for item in document_store.list_by_session(session.id)
+        if item.is_saved and item.output_format
+    }
+    for task in build_session_tasks(session):
+        for output in (task.get("result") or {}).get("output_files") or []:
+            output_format = str(output.get("output_format") or "").lower()
+            if output_format:
+                formats.add(output_format)
+    return sorted(formats)
 
 
 @router.get("/sessions/{session_id}")
@@ -161,6 +185,7 @@ async def send_message_stream(session_id: str, req: SendMessageRequest):
     file_context, file_info, document_records = _load_uploaded_files(req.file_ids)
 
     if document_records:
+
         def task_generator():
             live_task_id = f"session-task-{session_id}"
             try:
@@ -175,7 +200,7 @@ async def send_message_stream(session_id: str, req: SendMessageRequest):
                             task_type="文档任务",
                             message="正在分析文档并生成执行计划...",
                         ),
-                    }
+                    },
                 )
                 _append_user_message(session, content, file_info)
                 _persist_session(store, session)
@@ -186,14 +211,18 @@ async def send_message_stream(session_id: str, req: SendMessageRequest):
                     document_records[0],
                     append_user_message=False,
                 )
-                if task_message and task_message.metadata and task_message.metadata.get("task_event"):
+                if (
+                    task_message
+                    and task_message.metadata
+                    and task_message.metadata.get("task_event")
+                ):
                     yield _persisted_sse(
                         store,
                         session,
                         {
                             "type": "task_event",
                             "task": task_message.metadata["task_event"],
-                        }
+                        },
                     )
                 yield _persisted_sse(store, session, {"type": "done"})
             except Exception as exc:
@@ -211,7 +240,7 @@ async def send_message_stream(session_id: str, req: SendMessageRequest):
                             message="文档任务执行失败，请查看下方结果。",
                             error=str(exc),
                         ),
-                    }
+                    },
                 )
                 yield _persisted_sse(store, session, {"type": "error", "message": str(exc)})
 
@@ -236,10 +265,35 @@ async def send_message_stream(session_id: str, req: SendMessageRequest):
     is_task_confirmation = pending_task is not None and confirmation_intent is not None
 
     if is_ambiguity_follow_up or is_task_confirmation:
+
         def task_generator():
             live_task_id = pending_task["task_id"] if pending_task else f"session-task-{session_id}"
             try:
-                if pending_task_message and pending_task_message.metadata.get("office_task_payload"):
+                if pending_task_message and pending_task_message.metadata.get(
+                    "pending_file_write"
+                ):
+                    agent = get_agent()
+                    response_started_at = perf_counter()
+                    reply, _results = agent._complete_pending_file_write(
+                        session,
+                        content,
+                        response_started_at,
+                    )
+                    task_message = session.messages[-1]
+                    task_event = (task_message.metadata or {}).get("task_event")
+                    if task_event:
+                        yield _persisted_sse(
+                            store,
+                            session,
+                            {"type": "task_event", "task": task_event},
+                        )
+                    yield _persisted_sse(store, session, {"type": "text", "content": reply})
+                    yield _persisted_sse(store, session, {"type": "done"})
+                    return
+
+                if pending_task_message and pending_task_message.metadata.get(
+                    "office_task_payload"
+                ):
                     initial_status = "executing" if confirmation_intent else "awaiting_confirm"
                     initial_text = (
                         "正在根据你的确认生成结果文件..."
@@ -258,7 +312,7 @@ async def send_message_stream(session_id: str, req: SendMessageRequest):
                                 plan_display=(pending_task or {}).get("plan_display", ""),
                                 message=initial_text,
                             ),
-                        }
+                        },
                     )
                     if confirmation_intent:
                         agent = get_agent()
@@ -273,17 +327,23 @@ async def send_message_stream(session_id: str, req: SendMessageRequest):
                                 yield _persisted_sse(store, session, {"type": "done"})
                             elif chunk.startswith("\0TOOL_CALL_START:"):
                                 tools_str = chunk[17:-1]
-                                yield _persisted_sse(store, session, {"type": "tool_call", "tools": json.loads(tools_str)})
+                                yield _persisted_sse(
+                                    store,
+                                    session,
+                                    {"type": "tool_call", "tools": json.loads(tools_str)},
+                                )
                             elif chunk.startswith("\0TOOL_RESULT:"):
                                 parts = chunk[13:-1].split(":", 1)
                                 tool_name = parts[0]
                                 result = json.loads(parts[1])
-                                yield _persisted_sse(store, session, {"type": "tool_result", "name": tool_name, "result": result})
+                                yield _sse(
+                                    {"type": "tool_result", "name": tool_name, "result": result}
+                                )
                             elif chunk.startswith("\0TASK_EVENT:"):
                                 task_event = json.loads(chunk[12:-1])
-                                yield _persisted_sse(store, session, {"type": "task_event", "task": task_event})
+                                yield _sse({"type": "task_event", "task": task_event})
                             else:
-                                yield _persisted_sse(store, session, {"type": "text", "content": chunk})
+                                yield _sse({"type": "text", "content": chunk})
                     else:
                         response_started_at = perf_counter()
                         _append_user_message(session, content, [])
@@ -295,25 +355,35 @@ async def send_message_stream(session_id: str, req: SendMessageRequest):
                         session.messages.append(task_message)
                         session.status = SessionStatus.IDLE
                         session.touch()
-                        yield _persisted_sse(store, session, {"type": "task_event", "task": task_message.metadata["task_event"]})
+                        yield _sse(
+                            {"type": "task_event", "task": task_message.metadata["task_event"]}
+                        )
                         yield _persisted_sse(store, session, {"type": "done"})
                     return
 
-                if pending_task_message and pending_task_message.metadata.get("office_clarification_payload"):
+                if pending_task_message and pending_task_message.metadata.get(
+                    "office_clarification_payload"
+                ):
                     if confirmation_intent is False:
                         response_started_at = perf_counter()
                         _append_user_message(session, content, [])
                         _persist_session(store, session)
-                        payload = dict(pending_task_message.metadata.get("office_clarification_payload") or {})
+                        payload = dict(
+                            pending_task_message.metadata.get("office_clarification_payload") or {}
+                        )
                         task_message = Message(
                             role="assistant",
                             content=f"已停止《{payload.get('topic') or '当前文档'}》的需求确认。",
                             metadata={
-                                "response_ms": max(1, round((perf_counter() - response_started_at) * 1000)),
+                                "response_ms": max(
+                                    1, round((perf_counter() - response_started_at) * 1000)
+                                ),
                                 "task_event": {
-                                    "task_id": (pending_task or {}).get("task_id") or "office_clarification",
+                                    "task_id": (pending_task or {}).get("task_id")
+                                    or "office_clarification",
                                     "status": "rejected",
-                                    "task_type": (pending_task or {}).get("task_type") or "Office 需求确认",
+                                    "task_type": (pending_task or {}).get("task_type")
+                                    or "Office 需求确认",
                                     "message": "已按你的要求停止本次需求确认。",
                                     "steps": [
                                         {"label": "确认主题与范围", "status": "done"},
@@ -325,7 +395,9 @@ async def send_message_stream(session_id: str, req: SendMessageRequest):
                         session.messages.append(task_message)
                         session.status = SessionStatus.IDLE
                         session.touch()
-                        yield _persisted_sse(store, session, {"type": "task_event", "task": task_message.metadata["task_event"]})
+                        yield _sse(
+                            {"type": "task_event", "task": task_message.metadata["task_event"]}
+                        )
                         yield _persisted_sse(store, session, {"type": "done"})
                         return
 
@@ -342,17 +414,21 @@ async def send_message_stream(session_id: str, req: SendMessageRequest):
                             yield _persisted_sse(store, session, {"type": "done"})
                         elif chunk.startswith("\0TOOL_CALL_START:"):
                             tools_str = chunk[17:-1]
-                            yield _persisted_sse(store, session, {"type": "tool_call", "tools": json.loads(tools_str)})
+                            yield _persisted_sse(
+                                store,
+                                session,
+                                {"type": "tool_call", "tools": json.loads(tools_str)},
+                            )
                         elif chunk.startswith("\0TOOL_RESULT:"):
                             parts = chunk[13:-1].split(":", 1)
                             tool_name = parts[0]
                             result = json.loads(parts[1])
-                            yield _persisted_sse(store, session, {"type": "tool_result", "name": tool_name, "result": result})
+                            yield _sse({"type": "tool_result", "name": tool_name, "result": result})
                         elif chunk.startswith("\0TASK_EVENT:"):
                             task_event = json.loads(chunk[12:-1])
-                            yield _persisted_sse(store, session, {"type": "task_event", "task": task_event})
+                            yield _sse({"type": "task_event", "task": task_event})
                         else:
-                            yield _persisted_sse(store, session, {"type": "text", "content": chunk})
+                            yield _sse({"type": "text", "content": chunk})
                     return
 
                 initial_text = (
@@ -373,7 +449,7 @@ async def send_message_stream(session_id: str, req: SendMessageRequest):
                             plan_display=(pending_task or {}).get("plan_display", ""),
                             message=initial_text,
                         ),
-                    }
+                    },
                 )
                 task_message = _maybe_handle_task_message(
                     session,
@@ -381,14 +457,18 @@ async def send_message_stream(session_id: str, req: SendMessageRequest):
                     file_info,
                     document_records,
                 )
-                if task_message and task_message.metadata and task_message.metadata.get("task_event"):
+                if (
+                    task_message
+                    and task_message.metadata
+                    and task_message.metadata.get("task_event")
+                ):
                     yield _persisted_sse(
                         store,
                         session,
                         {
                             "type": "task_event",
                             "task": task_message.metadata["task_event"],
-                        }
+                        },
                     )
                 yield _persisted_sse(store, session, {"type": "done"})
             except Exception as exc:
@@ -407,7 +487,7 @@ async def send_message_stream(session_id: str, req: SendMessageRequest):
                             message="文档任务执行失败，请查看下方结果。",
                             error=str(exc),
                         ),
-                    }
+                    },
                 )
                 yield _persisted_sse(store, session, {"type": "error", "message": str(exc)})
 
@@ -418,6 +498,70 @@ async def send_message_stream(session_id: str, req: SendMessageRequest):
         )
 
     agent = get_agent()
+
+    if _looks_like_direct_office_request(content):
+
+        def direct_office_generator():
+            response_started_at = perf_counter()
+            try:
+                _append_user_message(session, content, file_info)
+                if session.title == "新会话" and len(session.messages) == 1:
+                    session.title = content[:20] + ("..." if len(content) > 20 else "")
+                session.status = SessionStatus.THINKING
+                _persist_session(store, session)
+
+                yield _persisted_sse(
+                    store,
+                    session,
+                    {
+                        "type": "task_event",
+                        "task": _build_live_task_event(
+                            task_id=f"office-plan-{session_id}",
+                            status="analyzing",
+                            task_type="Office 任务",
+                            message="正在检索资料并生成文档计划...",
+                        ),
+                    },
+                )
+
+                doc_kind, payload = agent._resolve_direct_document_request(session, content)
+                if payload is None or doc_kind is None:
+                    session.status = SessionStatus.IDLE
+                    session.touch()
+                    yield _persisted_sse(
+                        store,
+                        session,
+                        {"type": "text", "content": "我还没拿到足够信息来生成文件，请补充主题。"},
+                    )
+                    yield _persisted_sse(store, session, {"type": "done"})
+                    return
+
+                reply = agent._apply_direct_document_payload(
+                    session,
+                    doc_kind=doc_kind,
+                    payload=payload,
+                    user_input=content,
+                    response_started_at=response_started_at,
+                )
+                task_event = (session.messages[-1].metadata or {}).get("task_event")
+                if task_event:
+                    yield _persisted_sse(store, session, {"type": "task_event", "task": task_event})
+                yield _persisted_sse(store, session, {"type": "text", "content": reply})
+                yield _persisted_sse(store, session, {"type": "done"})
+            except Exception as exc:
+                session.status = SessionStatus.ERROR
+                session.touch()
+                yield _persisted_sse(
+                    store,
+                    session,
+                    {"type": "error", "message": str(exc)},
+                )
+
+        return StreamingResponse(
+            direct_office_generator(),
+            media_type="text/event-stream",
+            headers=_stream_headers(),
+        )
 
     def event_generator():
         try:
@@ -434,24 +578,18 @@ async def send_message_stream(session_id: str, req: SendMessageRequest):
                 elif chunk.startswith("\0TOOL_CALL_START:"):
                     tools_str = chunk[17:-1]
                     yield _persisted_sse(
-                        store,
-                        session,
-                        {"type": "tool_call", "tools": json.loads(tools_str)}
+                        store, session, {"type": "tool_call", "tools": json.loads(tools_str)}
                     )
                 elif chunk.startswith("\0TOOL_RESULT:"):
                     parts = chunk[13:-1].split(":", 1)
                     tool_name = parts[0]
                     result = json.loads(parts[1])
-                    yield _persisted_sse(
-                        store,
-                        session,
-                        {"type": "tool_result", "name": tool_name, "result": result}
-                    )
+                    yield _sse({"type": "tool_result", "name": tool_name, "result": result})
                 elif chunk.startswith("\0TASK_EVENT:"):
                     task_event = json.loads(chunk[12:-1])
-                    yield _persisted_sse(store, session, {"type": "task_event", "task": task_event})
+                    yield _sse({"type": "task_event", "task": task_event})
                 else:
-                    yield _persisted_sse(store, session, {"type": "text", "content": chunk})
+                    yield _sse({"type": "text", "content": chunk})
         except Exception as exc:
             session.status = SessionStatus.ERROR
             session.touch()
@@ -479,39 +617,55 @@ async def confirm_session_task(
     try:
         user_text = req.user_input
         if not user_text:
-            user_text = (
-                "确认执行当前文档任务"
-                if req.confirmed
-                else "拒绝当前文档任务"
-            )
+            user_text = "确认执行当前文档任务" if req.confirmed else "拒绝当前文档任务"
         pending_message = _find_pending_task_message(session)
         if (
             pending_message
             and pending_message.metadata.get("task_event", {}).get("task_id") == task_id
-            and pending_message.metadata.get("office_task_payload")
         ):
-            _append_user_message(session, user_text, [])
-            _persist_session(store, session)
             response_started_at = perf_counter()
             agent = get_agent()
-            task_message = (
-                agent.complete_pending_office_task(
+            if pending_message.metadata.get("pending_file_write"):
+                completion = agent._complete_pending_file_write(
                     session,
-                    pending_message,
+                    user_text,
                     response_started_at,
                 )
-                if req.confirmed
-                else agent.reject_pending_office_task(
-                    pending_message,
-                    response_started_at,
+                if completion is None:
+                    raise ValueError("没有找到待确认的文件写入任务")
+                task_message = session.messages[-1]
+            elif pending_message.metadata.get("office_task_payload"):
+                _append_user_message(session, user_text, [])
+                _persist_session(store, session)
+                task_message = (
+                    agent.complete_pending_office_task(
+                        session,
+                        pending_message,
+                        response_started_at,
+                    )
+                    if req.confirmed
+                    else agent.reject_pending_office_task(
+                        pending_message,
+                        response_started_at,
+                    )
                 )
-            )
-            session.messages.append(task_message)
-            session.status = (
-                SessionStatus.ERROR
-                if task_message.metadata.get("task_event", {}).get("status") == "failed"
-                else SessionStatus.IDLE
-            )
+                session.messages.append(task_message)
+                session.status = (
+                    SessionStatus.ERROR
+                    if task_message.metadata.get("task_event", {}).get("status") == "failed"
+                    else SessionStatus.IDLE
+                )
+            else:
+                _append_user_message(session, user_text, [])
+                _persist_session(store, session)
+                task_message = _run_task_confirmation(
+                    session,
+                    task_id,
+                    req.confirmed,
+                    user_text=user_text,
+                    resume_input=req.user_input,
+                    append_user_message=False,
+                )
         else:
             _append_user_message(session, user_text, [])
             _persist_session(store, session)
@@ -533,6 +687,164 @@ async def confirm_session_task(
 
     _persist_session(store, session)
     return {"message": task_message.model_dump(), "session": _session_detail(session)}
+
+
+@router.post("/sessions/{session_id}/tasks/{task_id}/confirm/stream")
+async def confirm_session_task_stream(
+    session_id: str,
+    task_id: str,
+    req: ConfirmSessionTaskRequest,
+):
+    """SSE 流式确认执行接口，实时返回任务执行进度"""
+    store = get_session_store()
+    session = store.get(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+
+    pending_message = _find_pending_task_message(session)
+    if (
+        not pending_message
+        or pending_message.metadata.get("task_event", {}).get("task_id") != task_id
+    ):
+        raise HTTPException(status_code=404, detail="任务不存在或已过期")
+
+    def task_generator():
+        live_task_id = task_id
+        try:
+            if pending_message.metadata.get("pending_file_write"):
+                agent = get_agent()
+                user_text = req.user_input or (
+                    "确认执行当前文档任务" if req.confirmed else "拒绝当前文档任务"
+                )
+                reply, _results = agent._complete_pending_file_write(
+                    session,
+                    user_text,
+                    perf_counter(),
+                )
+                task_message = session.messages[-1]
+                task_event = (task_message.metadata or {}).get("task_event")
+                if task_event:
+                    yield _persisted_sse(
+                        store,
+                        session,
+                        {"type": "task_event", "task": task_event},
+                    )
+                yield _persisted_sse(store, session, {"type": "text", "content": reply})
+                yield _persisted_sse(store, session, {"type": "done"})
+                return
+
+            # 发送初始 executing 事件
+            initial_event = _build_live_task_event(
+                task_id=live_task_id,
+                status="executing",
+                task_type=pending_message.metadata.get("task_event", {}).get(
+                    "task_type", "Office 任务"
+                ),
+                message="正在执行文档任务...",
+            )
+            # 更新活跃任务状态
+            from apps.api.app.services.session_task_view import update_active_task
+            update_active_task(live_task_id, initial_event)
+            yield _persisted_sse(store, session, {"type": "task_event", "task": initial_event})
+
+            if req.confirmed:
+                # 复用已有的流式执行方法
+                agent = get_agent()
+                user_text = req.user_input or "确认执行当前文档任务"
+                _append_user_message(session, user_text, [])
+                _persist_session(store, session)
+
+                for chunk in agent.stream_complete_pending_office_task(
+                    session, pending_message, perf_counter()
+                ):
+                    if chunk == "\0DONE\0":
+                        # 清除活跃任务状态
+                        from apps.api.app.services.session_task_view import clear_active_task
+                        clear_active_task(live_task_id)
+                        yield _persisted_sse(store, session, {"type": "done"})
+                    elif chunk.startswith("\0TOOL_CALL_START:"):
+                        tools_str = chunk[17:-1]
+                        yield _persisted_sse(
+                            store,
+                            session,
+                            {"type": "tool_call", "tools": json.loads(tools_str)},
+                        )
+                    elif chunk.startswith("\0TOOL_RESULT:"):
+                        parts = chunk[13:-1].split(":", 1)
+                        tool_name = parts[0]
+                        result = json.loads(parts[1])
+                        yield _sse({"type": "tool_result", "name": tool_name, "result": result})
+                    elif chunk.startswith("\0TASK_EVENT:"):
+                        task_event = json.loads(chunk[12:-1])
+                        # 更新活跃任务状态
+                        update_active_task(live_task_id, task_event)
+                        yield _sse({"type": "task_event", "task": task_event})
+                    else:
+                        yield _sse({"type": "text", "content": chunk})
+            else:
+                # 拒绝任务
+                agent = get_agent()
+                user_text = req.user_input or "拒绝当前文档任务"
+                _append_user_message(session, user_text, [])
+                _persist_session(store, session)
+                task_message = agent.reject_pending_office_task(pending_message, perf_counter())
+                session.messages.append(task_message)
+                session.status = SessionStatus.IDLE
+                session.touch()
+                # 清除活跃任务状态
+                from apps.api.app.services.session_task_view import clear_active_task
+                clear_active_task(live_task_id)
+                yield _sse({"type": "task_event", "task": task_message.metadata["task_event"]})
+                yield _sse({"type": "text", "content": task_message.content})
+                yield _persisted_sse(store, session, {"type": "done"})
+
+        except Exception as exc:
+            session.status = SessionStatus.ERROR
+            session.touch()
+            yield _persisted_sse(
+                store,
+                session,
+                {
+                    "type": "task_event",
+                    "task": _build_live_task_event(
+                        task_id=live_task_id,
+                        status="failed",
+                        task_type="Office 任务",
+                        message="任务执行失败",
+                        error=str(exc),
+                    ),
+                },
+            )
+            yield _persisted_sse(store, session, {"type": "error", "message": str(exc)})
+
+    return StreamingResponse(
+        task_generator(),
+        media_type="text/event-stream",
+        headers=_stream_headers(),
+    )
+
+
+@router.get("/sessions/{session_id}/tasks/{task_id}/status")
+async def get_task_status(session_id: str, task_id: str):
+    """查询任务实时状态（轮询兜底）"""
+    store = get_session_store()
+    session = store.get(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+
+    # 优先从活跃任务状态获取
+    from apps.api.app.services.session_task_view import get_active_task
+    active_task = get_active_task(task_id)
+    if active_task:
+        return active_task
+
+    # 从消息历史中查找
+    for message in reversed(session.messages):
+        task_event = message.metadata.get("task_event") if message.metadata else None
+        if task_event and task_event.get("task_id") == task_id:
+            return task_event
+
+    raise HTTPException(status_code=404, detail="任务不存在")
 
 
 def _load_uploaded_files(file_ids: list[str]) -> tuple[str, list[dict], list]:
@@ -563,7 +875,9 @@ def _load_uploaded_files(file_ids: list[str]) -> tuple[str, list[dict], list]:
         elif record.extracted_text:
             extracted = record.extracted_text.strip()
             if len(extracted) > MAX_FILE_CONTEXT_PER_FILE:
-                extracted = extracted[:MAX_FILE_CONTEXT_PER_FILE].rstrip() + "\n[已截断，避免上下文过长]"
+                extracted = (
+                    extracted[:MAX_FILE_CONTEXT_PER_FILE].rstrip() + "\n[已截断，避免上下文过长]"
+                )
             remaining = MAX_FILE_CONTEXT_TOTAL - len(file_context)
             if remaining <= 0:
                 break
@@ -771,6 +1085,18 @@ def _parse_confirmation_intent(content: str) -> bool | None:
     if normalized in REJECT_WORDS:
         return False
     return None
+
+
+def _looks_like_direct_office_request(content: str) -> bool:
+    text = content or ""
+    has_kind = bool(
+        re.search(
+            r"(ppt|PPT|幻灯片|powerpoint|word|Word|WORD|docx|Docx|文档|报告)",
+            text,
+        )
+    )
+    has_action = bool(re.search(r"(制作|生成|创建|整理|做|写|重做|重生成|重新生成)", text))
+    return has_kind and has_action
 
 
 def _build_task_message(task_response: dict, response_ms: int | None = None) -> Message:

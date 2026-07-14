@@ -196,7 +196,7 @@ def merge_document(template_path: str, output_path: str, data: dict[str, Any]) -
     import json
 
     data_json = json.dumps(data)
-    return run_officecli(["merge", template_path, output_path, data_json])
+    return run_officecli(["merge", template_path, output_path, "--data", data_json])
 
 
 @ToolRegistry.register("office_help")

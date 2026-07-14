@@ -14,8 +14,8 @@ export default function MessageBubble({ message }: Props) {
 
   if (message.role === "user") {
     return (
-      <div className="flex animate-fade-in items-start justify-end gap-3 py-3">
-        <div className="max-w-[78%] rounded-2xl rounded-tr-sm bg-gray-100 px-4 py-3 text-[14px] leading-relaxed text-gray-900">
+      <div className="flex animate-fade-in items-start justify-end gap-3 py-2">
+        <div className="max-w-[75%] rounded-xl rounded-tr-sm bg-gray-100 px-3.5 py-2 text-[12px] leading-relaxed text-gray-900">
           {message.content}
         </div>
         <div className="mt-0.5 flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full bg-gray-800 text-white">
@@ -54,13 +54,13 @@ export default function MessageBubble({ message }: Props) {
   }
 
   return (
-    <div className="flex animate-fade-in items-start gap-3 py-3">
+    <div className="flex animate-fade-in items-start gap-3 py-2">
       <div className="mt-0.5 flex-shrink-0">
         <Astronaut size={32} />
       </div>
       <div className="flex min-w-0 flex-1 flex-col items-start gap-1.5">
-        <span className="text-[11px] font-semibold text-gray-500">DocFlow</span>
-        <div className="max-w-full whitespace-pre-wrap rounded-2xl rounded-tl-sm bg-emerald-50 px-4 py-3 text-[14px] leading-relaxed text-gray-800">
+        <span className="text-[10px] font-semibold text-gray-500">DocFlow</span>
+        <div className="max-w-full whitespace-pre-wrap rounded-2xl rounded-tl-sm bg-emerald-50 px-4 py-2.5 text-[13px] leading-relaxed text-gray-800">
           {message.content || "（无内容）"}
         </div>
 
@@ -69,7 +69,7 @@ export default function MessageBubble({ message }: Props) {
             {message.tool_calls.map((tc, i) => (
               <div
                 key={i}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-gray-50 px-2.5 py-1.5 text-xs text-gray-500 ring-1 ring-gray-200/60"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-gray-50 px-2.5 py-1.5 text-[11px] text-gray-500 ring-1 ring-gray-200/60"
               >
                 <Settings size={11} className="text-gray-400" strokeWidth={2} />
                 <span className="font-medium text-gray-600">{tc.name}</span>

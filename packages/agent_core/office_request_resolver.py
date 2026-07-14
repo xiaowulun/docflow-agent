@@ -17,17 +17,18 @@ class OfficeRequestResolver:
         self._owner = owner
 
     def is_placeholder_topic(self, topic: str) -> bool:
-        normalized = re.sub(r"\s+", "", str(topic or "")).strip("《》\"'“”`").lower()
+        normalized = re.sub(r"\s+", "", str(topic or "")).strip("《》\"'""`").lower()
         if not normalized:
             return True
-        return bool(
-            re.fullmatch(
-                r"(一个|一份|个|版|word|docx?|pptx?|ppt|powerpoint|pdf|文档|报告|幻灯片|"
-                r"通用文档|通用报告|通用ppt|通用主题|办公文档|演示文稿|汇报材料|主题汇报)",
-                normalized,
-                flags=re.IGNORECASE,
-            )
-        )
+        # 常见的占位符主题
+        placeholders = [
+            "一个", "一份", "个", "版", "word", "docx", "doc", "pptx", "ppt",
+            "powerpoint", "pdf", "文档", "报告", "幻灯片", "通用文档", "通用报告",
+            "通用ppt", "通用主题", "办公文档", "演示文稿", "汇报材料", "主题汇报",
+            "工作", "工作汇报", "工作总结", "工作报告",  # 添加这些常见但无意义的主题
+        ]
+        conversational_fillers = {"那就", "不对", "不对想", "就", "还是", "然后", "我想", "想做"}
+        return normalized in placeholders or normalized in conversational_fillers
 
     def finalize_topic_candidate(self, topic: str, *, research: bool = False) -> str | None:
         cleaner = self._owner._clean_research_topic if research else self.clean_presentation_topic
@@ -56,13 +57,20 @@ class OfficeRequestResolver:
         if not text:
             return False
 
-        if re.search(r"(关于|围绕|主题|内容|讲|介绍|分析|复盘|总结|方案|计划|趋势|行业|市场|应用|发展)", text):
+        if re.search(
+            r"(关于|围绕|主题|内容|讲|介绍|分析|复盘|总结|方案|计划|趋势|行业|市场|应用|发展)",
+            text,
+        ):
             return True
 
         cleaned = text
         cleaned = re.sub(r"^(我现在|我想|想|准备|打算|帮我|请|麻烦你)", "", cleaned)
         cleaned = re.sub(r"(做|制作|生成|创建|写|整理)(一个|一份|个|版)?", "", cleaned)
-        cleaned = re.sub(r"(ppt|PPT|幻灯片|powerpoint|word|Word|WORD|docx|Docx|pdf|文档|报告)", "", cleaned)
+        cleaned = re.sub(
+            r"(ppt|PPT|幻灯片|powerpoint|word|Word|WORD|docx|Docx|pdf|文档|报告)",
+            "",
+            cleaned,
+        )
         cleaned = re.sub(r"(给|向).{0,12}?(汇报|展示|演讲|分享|路演|答辩)", "", cleaned)
         cleaned = re.sub(r"(要|想要|需要|现在|先|再|一下|一版|文件)$", "", cleaned)
         cleaned = cleaned.strip(" ，。,:：")
@@ -96,7 +104,7 @@ class OfficeRequestResolver:
     def extract_topic_from_file_reference(self, user_input: str, doc_kind: str) -> str | None:
         suffix_pattern = r"\.pptx?|\.(?:powerpoint)" if doc_kind == "ppt" else r"\.docx?|\.(?:word)"
         match = re.search(
-            rf"([^\s，。,:：;；“”\"'()（）/\\]+?)(?:{suffix_pattern})",
+            rf"""([^\s，。,:：;；“”"'()（）/\\]+?)(?:{suffix_pattern})""",
             user_input,
             flags=re.IGNORECASE,
         )
@@ -106,7 +114,7 @@ class OfficeRequestResolver:
 
     def clean_presentation_topic(self, topic: str) -> str:
         cleaned = str(topic or "")
-        cleaned = re.sub(r"^(帮我|请|麻烦你|给我)", "", cleaned).strip(" ，。,:：")
+        cleaned = re.sub(r"^(帮我|请|麻烦你|给我)", "", cleaned).strip(" ，。,:："'"'"")
         cleaned = re.sub(r"^(当前的|现在的|这个|这份|上一版的|上一份的)\s*", "", cleaned)
         cleaned = re.sub(r"^(?:一个|一份)\s*", "", cleaned)
         cleaned = re.sub(r"^(?:给|向).{0,12}?(?:汇报|展示|演讲|分享|路演|答辩)的?", "", cleaned)
@@ -123,8 +131,14 @@ class OfficeRequestResolver:
             cleaned,
         )
         cleaned = re.sub(r"(要|做得|风格|颜色|排版|格式).*$", "", cleaned).strip(" ，。,:：")
-        cleaned = re.sub(r"^(关于)\s*", "", cleaned).strip(" ，。,:：")
-        cleaned = re.sub(r"(主题汇报|主题报告|研究报告|调研报告|汇报材料)$", "", cleaned).strip(" ，。,:：")
+        cleaned = re.sub(r"^(?:关于|的)\s*", "", cleaned).strip(" ，。,:：")
+        cleaned = re.sub(
+            r"(主题汇报|主题报告|研究报告|调研报告|汇报材料)$",
+            "",
+            cleaned,
+        ).strip(" ，。,:：")
+        # 清理末尾的"的"字
+        cleaned = re.sub(r"的$", "", cleaned).strip(" ，。,:：")
         return cleaned
 
     def extract_direct_ppt_topic(self, user_input: str) -> str | None:
@@ -137,19 +151,24 @@ class OfficeRequestResolver:
         if not re.search(action_pattern, user_input):
             return None
 
-        match = re.search(
-            rf"{action_pattern}\s*(?:一个|一份|个|版)?\s*(.+?)(?:的)?(?:ppt|PPT|幻灯片|powerpoint)",
-            user_input,
+        # 改进：先清理动作词和格式词，再提取主题
+        cleaned = user_input
+        cleaned = re.sub(r"^(我现在|我想|想|准备|打算|帮我|请|麻烦你)", "", cleaned)
+        cleaned = re.sub(r"(做|制作|生成|创建|写|整理)(一个|一份|个|版)?", "", cleaned)
+        cleaned = re.sub(
+            r"(ppt|PPT|幻灯片|powerpoint)",
+            "",
+            cleaned,
         )
-        if match:
-            topic = match.group(1)
-        else:
-            about_match = re.search(r"(?:关于|围绕)(.+?)(?:的)?(?:ppt|PPT|幻灯片|powerpoint)", user_input)
-            if not about_match:
-                return None
-            topic = about_match.group(1)
+        cleaned = re.sub(r"(给|向).{0,12}?(汇报|展示|演讲|分享|路演|答辩)", "", cleaned)
+        cleaned = re.sub(r"(要|想要|需要|现在|先|再|一下|一版|文件)$", "", cleaned)
+        cleaned = cleaned.strip(" ，。,:：")
 
-        return self.finalize_topic_candidate(topic)
+        # 如果清理后为空，说明没有明确主题
+        if not cleaned or len(cleaned) < 2:
+            return None
+
+        return self.finalize_topic_candidate(cleaned)
 
     def extract_direct_docx_topic(self, user_input: str) -> str | None:
         if not re.search(r"(word|Word|WORD|docx|Docx|文档|报告)", user_input):
@@ -161,19 +180,24 @@ class OfficeRequestResolver:
         if not re.search(action_pattern, user_input):
             return None
 
-        match = re.search(
-            rf"{action_pattern}\s*(?:一个|一份|个|版)?\s*(.+?)(?:的)?(?:word|Word|WORD|docx|Docx|文档|报告)",
-            user_input,
+        # 改进：先清理动作词和格式词，再提取主题
+        cleaned = user_input
+        cleaned = re.sub(r"^(我现在|我想|想|准备|打算|帮我|请|麻烦你)", "", cleaned)
+        cleaned = re.sub(r"(做|制作|生成|创建|写|整理)(一个|一份|个|版)?", "", cleaned)
+        cleaned = re.sub(
+            r"(word|Word|WORD|docx|Docx|文档|报告)",
+            "",
+            cleaned,
         )
-        if match:
-            topic = match.group(1)
-        else:
-            about_match = re.search(r"(?:关于|围绕)(.+?)(?:的)?(?:word|Word|WORD|docx|Docx|文档|报告)", user_input)
-            if not about_match:
-                return None
-            topic = about_match.group(1)
+        cleaned = re.sub(r"(给|向).{0,12}?(汇报|展示|演讲|分享|路演|答辩)", "", cleaned)
+        cleaned = re.sub(r"(要|想要|需要|现在|先|再|一下|一版|文件)$", "", cleaned)
+        cleaned = cleaned.strip(" ，。,:：")
 
-        return self.finalize_topic_candidate(topic)
+        # 如果清理后为空，说明没有明确主题
+        if not cleaned or len(cleaned) < 2:
+            return None
+
+        return self.finalize_topic_candidate(cleaned)
 
     def user_references_previous_research(self, user_input: str) -> bool:
         return bool(
@@ -260,7 +284,11 @@ class OfficeRequestResolver:
         doc_kind: str,
     ) -> dict | None:
         if self.user_references_previous_research(user_input):
-            from_research = self.resolve_research_artifact_for_document(session, user_input, doc_kind)
+            from_research = self.resolve_research_artifact_for_document(
+                session,
+                user_input,
+                doc_kind,
+            )
             if from_research is not None:
                 return from_research
         direct = self.analyze_office_request(user_input, doc_kind)
@@ -278,7 +306,10 @@ class OfficeRequestResolver:
             payload = self._owner._prepare_office_task_payload(session, user_input, doc_kind)
             if payload is not None:
                 return doc_kind, payload
-            if hinted_doc_kind is None and self.request_mentions_document_kind(user_input, doc_kind):
+            if hinted_doc_kind is None and self.request_mentions_document_kind(
+                user_input,
+                doc_kind,
+            ):
                 hinted_doc_kind = doc_kind
         if hinted_doc_kind is not None:
             return hinted_doc_kind, {
@@ -289,3 +320,24 @@ class OfficeRequestResolver:
                 "clarification_mode": "chat",
             }
         return None, None
+
+    def classify_office_intent(self, user_input: str) -> dict:
+        """分类文档请求的意图"""
+        has_search_need = bool(re.search(r"(新闻|最新|今日|实时|当前)", user_input))
+        has_topic = bool(re.search(r"(关于|围绕|主题|内容|讲|介绍|分析)", user_input))
+        doc_kind = "ppt" if re.search(r"(ppt|PPT|幻灯片)", user_input) else "docx"
+
+        # 提取主题
+        topic = None
+        if doc_kind == "ppt":
+            topic = self.extract_direct_ppt_topic(user_input)
+        else:
+            topic = self.extract_direct_docx_topic(user_input)
+
+        return {
+            "doc_kind": doc_kind,
+            "topic": topic,
+            "needs_search": has_search_need,
+            "has_topic": has_topic,
+            "raw_input": user_input,
+        }

@@ -100,19 +100,25 @@ def run_officecli(
     except subprocess.TimeoutExpired as exc:
         raise OfficeCLIError(f"officecli 执行超时 ({timeout}s): {' '.join(cmd)}") from exc
 
-    if result.returncode != 0:
-        err = result.stderr.strip() or result.stdout.strip() or "未知错误"
-        raise OfficeCLIError(f"officecli 失败: {err}")
-
     if not expect_json:
+        if result.returncode != 0:
+            err = result.stderr.strip() or result.stdout.strip() or "未知错误"
+            raise OfficeCLIError(f"officecli 失败: {err}")
         return {"stdout": result.stdout.strip()}
 
     try:
-        return json.loads(result.stdout)
+        payload = json.loads(result.stdout)
     except json.JSONDecodeError as exc:
+        if result.returncode != 0:
+            err = result.stderr.strip() or result.stdout.strip() or "未知错误"
+            raise OfficeCLIError(f"officecli 失败: {err}") from exc
         raise OfficeCLIError(
             f"无法解析 officecli JSON 输出: {exc}\n原始输出:\n{result.stdout[:500]}"
         ) from exc
+    if result.returncode != 0 and not payload.get("success", False):
+        err = result.stderr.strip() or result.stdout.strip() or "未知错误"
+        raise OfficeCLIError(f"officecli 失败: {err}")
+    return payload
 
 
 class OfficeCLIError(Exception):

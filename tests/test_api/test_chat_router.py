@@ -8,6 +8,161 @@ from apps.api.app.services.session_store import SessionStore
 from packages.schemas.conversation import Message, Session, SessionStatus
 
 
+@pytest.mark.parametrize(
+    ("confirmed", "expected_text", "expected_status"),
+    [
+        (True, "确认", "done"),
+        (False, "取消", "rejected"),
+    ],
+)
+def test_confirm_session_task_handles_pending_chat_file_write(
+    tmp_path, monkeypatch, confirmed, expected_text, expected_status
+):
+    store = SessionStore(storage_dir=tmp_path / "sessions")
+    session = store.create(Session(title="test", model="m"))
+    session.messages.append(
+        Message(
+            role="assistant",
+            content="内容已准备好，等待确认。",
+            metadata={
+                "pending_file_write": {
+                    "tool_calls": [
+                        {
+                            "id": "write-1",
+                            "name": "create_presentation_from_outline",
+                            "arguments": {"title": "AI 行业影响"},
+                        }
+                    ]
+                },
+                "task_event": {
+                    "task_id": "file-write-123",
+                    "status": "awaiting_confirm",
+                    "task_type": "文件写入",
+                    "confirmation_request": {"kind": "plan_review"},
+                },
+            },
+        )
+    )
+    store.update(session.id)
+    calls = []
+
+    class StubAgent:
+        def _complete_pending_file_write(self, current_session, user_input, _started_at):
+            calls.append(user_input)
+            pending = current_session.messages[-1]
+            pending.metadata["pending_file_write"] = {}
+            current_session.messages.append(Message(role="user", content=user_input))
+            current_session.messages.append(
+                Message(
+                    role="assistant",
+                    content="已完成" if user_input == "确认" else "已取消",
+                    metadata={
+                        "task_event": {
+                            "task_id": "file-write-123",
+                            "status": "done" if user_input == "确认" else "rejected",
+                            "task_type": "文件写入",
+                        }
+                    },
+                )
+            )
+            current_session.status = SessionStatus.IDLE
+            return current_session.messages[-1].content, []
+
+    monkeypatch.setattr(chat_router, "get_session_store", lambda: store)
+    monkeypatch.setattr(chat_router, "get_agent", lambda: StubAgent())
+    monkeypatch.setattr(
+        chat_router,
+        "get_task_service",
+        lambda: (_ for _ in ()).throw(AssertionError("不应交给旧任务服务")),
+    )
+
+    response = asyncio.run(
+        chat_router.confirm_session_task(
+            session.id,
+            "file-write-123",
+            chat_router.ConfirmSessionTaskRequest(confirmed=confirmed, user_input=expected_text),
+        )
+    )
+
+    assert calls == [expected_text]
+    assert response["message"]["metadata"]["task_event"]["status"] == expected_status
+
+
+def test_send_message_stream_confirms_pending_chat_file_write_without_office_fallback(
+    tmp_path, monkeypatch
+):
+    """输入框里的“确认”也必须恢复原始待写入工具调用。"""
+    store = SessionStore(storage_dir=tmp_path / "sessions")
+    session = store.create(Session(title="test", model="m"))
+    session.messages.append(
+        Message(
+            role="assistant",
+            content="内容已准备好，等待确认。",
+            metadata={
+                "pending_file_write": {
+                    "tool_calls": [
+                        {
+                            "id": "write-1",
+                            "name": "create_presentation_from_outline",
+                            "arguments": {"title": "AI"},
+                        }
+                    ]
+                },
+                "task_event": {
+                    "task_id": "file-write-123",
+                    "status": "awaiting_confirm",
+                    "task_type": "文件写入",
+                    "confirmation_request": {"kind": "plan_review"},
+                },
+            },
+        )
+    )
+    store.update(session.id)
+
+    class StubAgent:
+        def _complete_pending_file_write(self, current_session, user_input, _started_at):
+            assert user_input == "确认"
+            current_session.messages.append(Message(role="user", content=user_input))
+            current_session.messages.append(
+                Message(
+                    role="assistant",
+                    content="已完成文件写入",
+                    metadata={
+                        "task_event": {
+                            "task_id": "file-write-123",
+                            "status": "done",
+                            "task_type": "文件写入",
+                        }
+                    },
+                )
+            )
+            current_session.status = SessionStatus.IDLE
+            return "已完成文件写入", []
+
+        def stream_complete_pending_office_task(self, *_args):
+            raise AssertionError("普通待写入任务不应走 Office fallback")
+
+    monkeypatch.setattr(chat_router, "get_session_store", lambda: store)
+    monkeypatch.setattr(chat_router, "get_agent", lambda: StubAgent())
+
+    response = asyncio.run(
+        chat_router.send_message_stream(
+            session.id,
+            chat_router.SendMessageRequest(content="确认"),
+        )
+    )
+    chunks = []
+    while True:
+        try:
+            chunks.append(asyncio.run(response.body_iterator.__anext__()))
+        except StopAsyncIteration:
+            break
+
+    body = "".join(chunks)
+    assert "已完成文件写入" in body
+    assert "office_docx_" not in body
+
+
 def test_maybe_handle_task_message_routes_office_clarification_followup(monkeypatch):
     session = Session(title="test", model="m")
     session.messages.append(
@@ -34,7 +189,9 @@ def test_maybe_handle_task_message_routes_office_clarification_followup(monkeypa
     )
 
     class StubAgent:
-        def resume_pending_office_clarification(self, session, pending_message, user_input, response_started_at):
+        def resume_pending_office_clarification(
+            self, session, pending_message, user_input, response_started_at
+        ):
             assert user_input == "把第4页换成具体数据"
             return Message(
                 role="assistant",
@@ -215,3 +372,272 @@ def test_send_message_stream_persists_user_turn_before_first_chunk(tmp_path, mon
 
     assert "第一段" in first_chunk
     assert persisted["messages"][-1]["content"] == "你好"
+
+
+def test_send_message_stream_routes_direct_ppt_to_office_plan(tmp_path, monkeypatch):
+    storage_dir = tmp_path / "sessions"
+    store = SessionStore(storage_dir=storage_dir)
+    session = store.create(Session(title="新会话", model="m"))
+    calls = []
+
+    class StubAgent:
+        def _resolve_direct_document_request(self, current_session, user_input):
+            calls.append(("resolve", user_input, current_session.messages[-1].content))
+            return "ppt", {
+                "topic": "ai对各个行业的影响",
+                "focus": "overview",
+                "plan_display": "PPT 大纲：\n  1. 行业影响",
+                "compose_payload": {
+                    "title": "ai对各个行业的影响",
+                    "subtitle": "基于公开资料整理",
+                    "slides": [{"title": "行业影响", "body": "AI 正在影响多个行业。"}],
+                },
+                "stage_timings_ms": {"retrieval": 1, "synthesis": 1},
+                "research_summary": {
+                    "query_count": 1,
+                    "source_count": 1,
+                    "queries": ["AI 行业影响"],
+                },
+            }
+
+        def _apply_direct_document_payload(
+            self,
+            current_session,
+            *,
+            doc_kind,
+            payload,
+            user_input,
+            response_started_at,
+        ):
+            calls.append(("apply", doc_kind, payload["topic"], user_input))
+            current_session.messages.append(
+                Message(
+                    role="assistant",
+                    content="我已经整理好 PPT 计划。你确认后，我再正式创建文件并写入内容。",
+                    metadata={
+                        "task_event": {
+                            "task_id": "office_ppt_ai",
+                            "status": "awaiting_confirm",
+                            "task_type": "资料增强型PPT",
+                            "confirmation_request": {"kind": "plan_review"},
+                        }
+                    },
+                )
+            )
+            current_session.status = SessionStatus.AWAITING_CONFIRMATION
+            return current_session.messages[-1].content
+
+        def chat_stream(self, *args, **kwargs):
+            raise AssertionError("direct PPT requests must not fall back to generic chat_stream")
+
+    monkeypatch.setattr(chat_router, "get_session_store", lambda: store)
+    monkeypatch.setattr(chat_router, "get_agent", lambda: StubAgent())
+
+    response = asyncio.run(
+        chat_router.send_message_stream(
+            session.id,
+            chat_router.SendMessageRequest(content="帮我生成一份 “ai对各个行业的影响” ppt"),
+        )
+    )
+
+    chunks = []
+    while True:
+        try:
+            chunks.append(asyncio.run(response.body_iterator.__anext__()))
+        except StopAsyncIteration:
+            break
+
+    body = "".join(chunks)
+    assert calls[0][0] == "resolve"
+    assert calls[1][0] == "apply"
+    assert "awaiting_confirm" in body
+    assert "我已经整理好 PPT 计划" in body
+
+
+def test_confirm_session_task_stream_emits_executing_event(tmp_path, monkeypatch):
+    """测试确认执行 SSE 流发出 executing 事件"""
+    store = SessionStore(storage_dir=tmp_path / "sessions")
+    session = store.create(Session(title="test", model="m"))
+    session.messages.append(
+        Message(
+            role="assistant",
+            content="等待确认",
+            metadata={
+                "office_task_payload": {"doc_kind": "ppt", "topic": "test"},
+                "task_event": {
+                    "task_id": "task-123",
+                    "status": "awaiting_confirm",
+                    "task_type": "PPT",
+                },
+            },
+        )
+    )
+    store.update(session.id)
+
+    class StubAgent:
+        def stream_complete_pending_office_task(self, session, pending_message, started_at):
+            yield '\0TASK_EVENT:{"task_id":"task-123","status":"executing","message":"执行中..."}\0'
+            yield '\0TASK_EVENT:{"task_id":"task-123","status":"done","message":"完成"}\0'
+            yield '\0DONE\0'
+
+        def reject_pending_office_task(self, pending_message, started_at):
+            return Message(
+                role="assistant",
+                content="已取消",
+                metadata={"task_event": {"task_id": "task-123", "status": "rejected"}},
+            )
+
+    monkeypatch.setattr(chat_router, "get_session_store", lambda: store)
+    monkeypatch.setattr(chat_router, "get_agent", lambda: StubAgent())
+
+    response = asyncio.run(
+        chat_router.confirm_session_task_stream(
+            session.id,
+            "task-123",
+            chat_router.ConfirmSessionTaskRequest(confirmed=True),
+        )
+    )
+
+    chunks = []
+    while True:
+        try:
+            chunks.append(asyncio.run(response.body_iterator.__anext__()))
+        except StopAsyncIteration:
+            break
+
+    body = "".join(chunks)
+    assert "executing" in body
+    assert "done" in body
+
+
+def test_confirm_session_task_stream_can_reject(tmp_path, monkeypatch):
+    """测试确认执行 SSE 流可以拒绝任务"""
+    store = SessionStore(storage_dir=tmp_path / "sessions")
+    session = store.create(Session(title="test", model="m"))
+    session.messages.append(
+        Message(
+            role="assistant",
+            content="等待确认",
+            metadata={
+                "office_task_payload": {"doc_kind": "ppt", "topic": "test"},
+                "task_event": {
+                    "task_id": "task-123",
+                    "status": "awaiting_confirm",
+                    "task_type": "PPT",
+                },
+            },
+        )
+    )
+    store.update(session.id)
+
+    class StubAgent:
+        def stream_complete_pending_office_task(self, session, pending_message, started_at):
+            yield '\0TASK_EVENT:{"task_id":"task-123","status":"executing"}\0'
+            yield '\0DONE\0'
+
+        def reject_pending_office_task(self, pending_message, started_at):
+            return Message(
+                role="assistant",
+                content="已取消，不会创建文件。",
+                metadata={"task_event": {"task_id": "task-123", "status": "rejected"}},
+            )
+
+    monkeypatch.setattr(chat_router, "get_session_store", lambda: store)
+    monkeypatch.setattr(chat_router, "get_agent", lambda: StubAgent())
+
+    response = asyncio.run(
+        chat_router.confirm_session_task_stream(
+            session.id,
+            "task-123",
+            chat_router.ConfirmSessionTaskRequest(confirmed=False),
+        )
+    )
+
+    chunks = []
+    while True:
+        try:
+            chunks.append(asyncio.run(response.body_iterator.__anext__()))
+        except StopAsyncIteration:
+            break
+
+    body = "".join(chunks)
+    assert "rejected" in body
+    assert "已取消" in body
+
+
+def test_get_task_status_returns_active_task(tmp_path, monkeypatch):
+    """测试任务状态轮询接口返回活跃任务状态"""
+    from apps.api.app.services.session_task_view import clear_active_task, update_active_task
+
+    store = SessionStore(storage_dir=tmp_path / "sessions")
+    session = store.create(Session(title="test", model="m"))
+    store.update(session.id)
+
+    # 更新活跃任务状态
+    update_active_task("task-123", {
+        "task_id": "task-123",
+        "status": "executing",
+        "progress_percent": 50,
+        "current_tool": "create_pptx",
+    })
+
+    monkeypatch.setattr(chat_router, "get_session_store", lambda: store)
+
+    # 查询任务状态
+    result = asyncio.run(
+        chat_router.get_task_status(session.id, "task-123")
+    )
+
+    assert result["task_id"] == "task-123"
+    assert result["status"] == "executing"
+    assert result["progress_percent"] == 50
+
+    # 清理
+    clear_active_task("task-123")
+
+
+def test_get_task_status_falls_back_to_message_history(tmp_path, monkeypatch):
+    """测试任务状态轮询接口回退到消息历史"""
+    store = SessionStore(storage_dir=tmp_path / "sessions")
+    session = store.create(Session(title="test", model="m"))
+    session.messages.append(
+        Message(
+            role="assistant",
+            content="已完成",
+            metadata={
+                "task_event": {
+                    "task_id": "task-456",
+                    "status": "done",
+                    "message": "任务完成",
+                },
+            },
+        )
+    )
+    store.update(session.id)
+
+    monkeypatch.setattr(chat_router, "get_session_store", lambda: store)
+
+    # 查询任务状态
+    result = asyncio.run(
+        chat_router.get_task_status(session.id, "task-456")
+    )
+
+    assert result["task_id"] == "task-456"
+    assert result["status"] == "done"
+
+
+def test_get_task_status_returns_404_for_missing_task(tmp_path, monkeypatch):
+    """测试任务状态轮询接口对不存在的任务返回 404"""
+    store = SessionStore(storage_dir=tmp_path / "sessions")
+    session = store.create(Session(title="test", model="m"))
+    store.update(session.id)
+
+    monkeypatch.setattr(chat_router, "get_session_store", lambda: store)
+
+    # 查询不存在的任务状态
+    with pytest.raises(chat_router.HTTPException) as exc_info:
+        asyncio.run(
+            chat_router.get_task_status(session.id, "nonexistent-task")
+        )
+
+    assert exc_info.value.status_code == 404

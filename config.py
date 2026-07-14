@@ -32,10 +32,13 @@ class Settings(BaseSettings):
     tavily_api_key: str = ""
 
     # 飞书配置
+    feishu_enabled: bool = False
     feishu_app_id: str = ""
     feishu_app_secret: str = ""
     feishu_verification_token: str = ""
     feishu_encrypt_key: str = ""
+    feishu_log_level: str = "INFO"
+    feishu_reply_in_thread: bool = False
 
     # 便捷属性
     @property
@@ -44,7 +47,7 @@ class Settings(BaseSettings):
 
     @property
     def output_dir(self) -> Path:
-        return self.storage_dir / "outputs"
+        return _PROJECT_ROOT / "create_files"
 
     class Config:
         env_file = ".env"
