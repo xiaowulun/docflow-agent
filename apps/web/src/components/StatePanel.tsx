@@ -14,8 +14,10 @@ import {
   downloadSessionContent,
   getSession,
   getTaskStatus,
+  submitTaskFeedback,
   type OutputFileRef,
   type SessionDetail,
+  type TaskFeedbackCategory,
   type TaskEvent,
   type TaskStepState,
 } from "@/lib/chatApi";
@@ -132,6 +134,9 @@ export default function StatePanel({
   liveTaskEvent = null,
 }: StatePanelProps) {
   const [session, setSession] = useState<SessionDetail | null>(null);
+  const [feedbackCategory, setFeedbackCategory] = useState<TaskFeedbackCategory | null>(null);
+  const [feedbackComment, setFeedbackComment] = useState("");
+  const [feedbackState, setFeedbackState] = useState<"idle" | "submitting" | "submitted" | "error">("idle");
 
   useEffect(() => {
     if (!sessionId) {
@@ -197,6 +202,23 @@ export default function StatePanel({
   }, [currentTask, session, taskOutputFile]);
   const outputFile = outputFiles[0] || null;
   const toolChips = currentTask ? getToolChips(currentTask) : [];
+
+  useEffect(() => {
+    setFeedbackCategory(null);
+    setFeedbackComment("");
+    setFeedbackState("idle");
+  }, [currentTask?.task_id]);
+
+  async function sendFeedback() {
+    if (!sessionId || !currentTask || !feedbackCategory) return;
+    setFeedbackState("submitting");
+    try {
+      await submitTaskFeedback(sessionId, currentTask.task_id, feedbackCategory, feedbackComment);
+      setFeedbackState("submitted");
+    } catch {
+      setFeedbackState("error");
+    }
+  }
 
   return (
     <aside className="flex w-[336px] flex-shrink-0 flex-col border-l border-[#ddd2bf] bg-[#efe7da] text-[#342c24]">
@@ -362,6 +384,62 @@ export default function StatePanel({
                 <p className="mt-2 rounded-xl bg-red-50 px-3 py-2 text-[12px] text-red-600">
                   {currentTask.error_detail || currentTask.error}
                 </p>
+              </section>
+            )}
+
+            {currentTask.status === "done" && sessionId && (
+              <section className="border-b border-[#ddd2bf] px-5 py-4">
+                <h3 className="text-[12px] font-medium text-[#8f7e69]">成品反馈</h3>
+                {feedbackState === "submitted" ? (
+                  <p className="mt-3 rounded-xl bg-emerald-50 px-3 py-2 text-[12px] text-emerald-700">
+                    已记录，后续会用于改进生成与校验规则。
+                  </p>
+                ) : (
+                  <>
+                    <div className="mt-3 flex flex-wrap gap-2">
+                      {[
+                        ["helpful", "有帮助"],
+                        ["inaccurate", "内容不准确"],
+                        ["formatting", "格式有问题"],
+                      ].map(([category, label]) => (
+                        <button
+                          key={category}
+                          onClick={() => {
+                            setFeedbackCategory(category as TaskFeedbackCategory);
+                            setFeedbackState("idle");
+                          }}
+                          className={`rounded-xl border px-2.5 py-1.5 text-[11px] font-medium transition ${
+                            feedbackCategory === category
+                              ? "border-[#cf5b2c] bg-[#fff0e7] text-[#b9471c]"
+                              : "border-[#e5d7c5] bg-[#f8f2e8] text-[#735f4d] hover:border-[#d8bf9c]"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    {feedbackCategory && (
+                      <>
+                        <textarea
+                          value={feedbackComment}
+                          onChange={(event) => setFeedbackComment(event.target.value.slice(0, 1000))}
+                          placeholder="可选：补充具体问题，方便后续改进"
+                          className="mt-3 min-h-20 w-full rounded-xl border border-[#e3d5c3] bg-white px-3 py-2 text-[12px] text-[#2f2922] outline-none placeholder:text-[#aa9c89] focus:border-[#cf5b2c]"
+                        />
+                        <button
+                          onClick={sendFeedback}
+                          disabled={feedbackState === "submitting"}
+                          className="mt-2 rounded-xl bg-[#cf5b2c] px-3 py-2 text-[11px] font-medium text-white disabled:opacity-60"
+                        >
+                          {feedbackState === "submitting" ? "提交中…" : "提交反馈"}
+                        </button>
+                        {feedbackState === "error" && (
+                          <p className="mt-2 text-[11px] text-red-600">提交失败，请稍后重试。</p>
+                        )}
+                      </>
+                    )}
+                  </>
+                )}
               </section>
             )}
 

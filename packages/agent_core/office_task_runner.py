@@ -194,6 +194,9 @@ class OfficeTaskRunner:
         task_event = {
             "task_id": orchestrator_task_id,
             "status": "awaiting_confirm",
+            # Keep the canonical recovery state with the visible task event so it
+            # is persisted with the task record, not only inside chat metadata.
+            "task_snapshot": task_snapshot,
             "task_type": f"{focus_label}{noun}",
             "message": f"已完成资料检索和结构规划，等待你确认后生成 {noun} 文件。",
             "plan_display": plan_display,

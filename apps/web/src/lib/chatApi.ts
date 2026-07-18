@@ -155,6 +155,18 @@ export interface TaskEvent {
   task_snapshot?: Record<string, unknown>;
 }
 
+export type TaskFeedbackCategory = "helpful" | "inaccurate" | "formatting" | "other";
+
+export interface TaskFeedback {
+  feedback_id: string;
+  task_id: string;
+  session_id: string;
+  category: TaskFeedbackCategory;
+  helpful: boolean | null;
+  comment: string | null;
+  created_at: string;
+}
+
 export interface ChatMessageMetadata {
   files?: ChatFileMeta[];
   task_event?: TaskEvent;
@@ -377,6 +389,26 @@ export async function getTaskStatus(
   } catch {
     return null;
   }
+}
+
+export function submitTaskFeedback(
+  sessionId: string,
+  taskId: string,
+  category: TaskFeedbackCategory,
+  comment?: string
+): Promise<TaskFeedback> {
+  return request<TaskFeedback>(
+    `${API_BASE}/chat/sessions/${sessionId}/tasks/${taskId}/feedback`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        category,
+        helpful: category === "helpful",
+        comment: comment?.trim() || null,
+      }),
+    }
+  );
 }
 
 /** SSE 流式确认执行任务 */

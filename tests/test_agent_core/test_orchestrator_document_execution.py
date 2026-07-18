@@ -1,3 +1,5 @@
+from apps.api.app.services.task_quality_store import TaskQualityStore
+from packages.agent_core import conversation as conversation_module
 from packages.agent_core.conversation import ConversationAgent
 from packages.agent_core.office_task_runner import OfficeTaskRunner
 from packages.agent_core.orchestrator import Orchestrator
@@ -227,6 +229,10 @@ def test_conversation_office_plan_uses_orchestrator_as_its_only_lifecycle_owner(
 
     task_id = pending.metadata["office_task_payload"]["orchestrator_task_id"]
     assert "document_job" not in pending.metadata
+    assert (
+        pending.metadata["task_event"]["task_snapshot"]
+        == pending.metadata["office_task_payload"]["task_snapshot"]
+    )
     task = agent._document_orchestrators[task_id].get_task(task_id)
     assert task is not None
     assert task.status == TaskStatus.AWAITING_CONFIRM
@@ -260,7 +266,7 @@ def test_orchestrated_pending_message_fails_closed_without_runtime_state(monkeyp
     assert "未执行文件写入" in result.metadata["task_event"]["message"]
 
 
-def test_orchestrated_office_task_can_restore_from_snapshot(monkeypatch):
+def test_orchestrated_office_task_can_restore_from_sqlite_snapshot(monkeypatch, tmp_path):
     get_task_runtime_registry().clear()
     agent = ConversationAgent.__new__(ConversationAgent)
     agent._office_runner = OfficeTaskRunner(agent)
@@ -289,6 +295,10 @@ def test_orchestrated_office_task_can_restore_from_snapshot(monkeypatch):
         response_started_at=0.0,
     )
     task_id = pending.metadata["office_task_payload"]["orchestrator_task_id"]
+    quality_store = TaskQualityStore(database_path=tmp_path / "task-quality.db")
+    quality_store.upsert_task_event(pending.metadata["task_event"], session_id="session-1")
+    pending.metadata["office_task_payload"].pop("task_snapshot")
+    monkeypatch.setattr(conversation_module, "get_task_quality_store", lambda: quality_store)
 
     get_task_runtime_registry().clear()
     restarted = ConversationAgent.__new__(ConversationAgent)

@@ -25,6 +25,7 @@ from uuid import uuid4
 from openai import OpenAI
 
 from apps.api.app.services.document_store import get_document_store
+from apps.api.app.services.task_quality_store import get_task_quality_store
 from config import llm_completion_options, settings
 from packages.agent_core.content_context_resolver import ContentContextResolver
 from packages.agent_core.office_request_resolver import OfficeRequestResolver
@@ -147,6 +148,8 @@ class ConversationAgent:
         snapshot: dict | None = None,
     ) -> Orchestrator | None:
         runtime = self._get_task_runtime()
+        if snapshot is None:
+            snapshot = get_task_quality_store().get_task_snapshot(task_id)
         return runtime.resolve(task_id, snapshot)
 
     def get_available_tools(self) -> list[ToolInfo]:

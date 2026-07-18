@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from apps.api.app.services.task_quality_store import TaskQualityStore
 from apps.api.app.services.task_service import TaskService
 from packages.agent_core.orchestrator import Orchestrator
 from packages.agent_core.task_runtime import get_task_runtime_registry
@@ -18,7 +19,7 @@ def test_task_service_can_restore_uploaded_document_task_from_snapshot(monkeypat
     registry = get_task_runtime_registry()
     registry.clear()
     file_path = _make_file(tmp_path, "sample.docx")
-    service = TaskService()
+    service = TaskService(TaskQualityStore(database_path=tmp_path / "task-quality.db"))
 
     def fake_analyze(file_info: FileInfo) -> FileAnalysis:
         return FileAnalysis(file_info=file_info, text_content="existing text")
@@ -63,18 +64,15 @@ def test_task_service_can_restore_uploaded_document_task_from_snapshot(monkeypat
 
     created = service.create_and_plan(file_path, "请按模板写入内容")
     task_id = created["task_id"]
-    snapshot = created["task_snapshot"]
-
     registry.clear()
 
-    completed = service.confirm_and_execute(
-        task_id,
-        True,
-        task_snapshot=snapshot,
-    )
+    completed = service.confirm_and_execute(task_id, True)
 
     assert completed["status"] == "done"
     assert completed["task_snapshot"]["task"]["status"] == "done"
     restored = service.get_task(task_id)
     assert restored is not None
     assert restored.status == TaskStatus.DONE
+    registry.clear()
+    assert service.get_task(task_id).status == TaskStatus.DONE
+    assert service.get_audit_log(task_id) is not None

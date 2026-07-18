@@ -17,6 +17,7 @@ from apps.api.app.services.document_store import get_document_store
 from apps.api.app.services.file_store import get_file_store
 from apps.api.app.services.session_store import get_session_store
 from apps.api.app.services.session_task_view import build_session_tasks
+from apps.api.app.services.task_quality_store import get_task_quality_store
 from apps.api.app.services.task_service import get_task_service
 from config import settings
 from packages.agent_core.conversation import ConversationAgent
@@ -58,6 +59,12 @@ class RenameSessionRequest(BaseModel):
 class ConfirmSessionTaskRequest(BaseModel):
     confirmed: bool
     user_input: str | None = None
+
+
+class TaskFeedbackRequest(BaseModel):
+    category: str
+    helpful: bool | None = None
+    comment: str | None = None
 
 
 @router.post("/sessions")
@@ -832,6 +839,53 @@ async def get_task_status(session_id: str, task_id: str):
     raise HTTPException(status_code=404, detail="任务不存在")
 
 
+@router.get("/sessions/{session_id}/tasks/{task_id}/quality")
+async def get_task_quality(session_id: str, task_id: str):
+    """读取任务校验结果与已提交的用户反馈。"""
+    session = _get_session_task_owner(session_id, task_id)
+    quality_store = get_task_quality_store()
+    task_event = _find_task_event(session, task_id)
+    if task_event:
+        quality_store.upsert_task_event(task_event, session_id=session_id)
+    quality = quality_store.get_quality(task_id)
+    if quality is None:
+        raise HTTPException(status_code=404, detail="任务质量记录不存在")
+    return quality
+
+
+@router.post("/sessions/{session_id}/tasks/{task_id}/feedback")
+async def submit_task_feedback(
+    session_id: str,
+    task_id: str,
+    request: TaskFeedbackRequest,
+):
+    """保存单用户本地使用中的成品质量反馈。"""
+    allowed_categories = {"helpful", "inaccurate", "formatting", "other"}
+    if request.category not in allowed_categories:
+        raise HTTPException(status_code=422, detail="不支持的反馈类型")
+    if request.comment and len(request.comment) > 1000:
+        raise HTTPException(status_code=422, detail="反馈说明不能超过 1000 个字符")
+
+    session = _get_session_task_owner(session_id, task_id)
+    task_event = _find_task_event(session, task_id)
+    if task_event is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    quality_store = get_task_quality_store()
+    quality_store.upsert_task_event(task_event, session_id=session_id)
+    helpful = request.helpful if request.helpful is not None else request.category == "helpful"
+    try:
+        feedback = quality_store.add_feedback(
+            task_id=task_id,
+            session_id=session_id,
+            category=request.category,
+            helpful=helpful,
+            comment=request.comment.strip() if request.comment else None,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return feedback
+
+
 def _load_uploaded_files(file_ids: list[str]) -> tuple[str, list[dict], list]:
     file_context = ""
     file_info: list[dict] = []
@@ -1071,6 +1125,25 @@ def _find_pending_task_message(session: Session, task_id: str | None = None) -> 
     return None
 
 
+def _find_task_event(session: Session, task_id: str) -> dict | None:
+    for message in reversed(session.messages):
+        metadata = message.metadata or {}
+        task_event = metadata.get("task_event")
+        if task_event and task_event.get("task_id") == task_id:
+            return task_event
+    return None
+
+
+def _get_session_task_owner(session_id: str, task_id: str) -> Session:
+    store = get_session_store()
+    session = store.get(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    if _find_task_event(session, task_id) is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return session
+
+
 def _parse_confirmation_intent(content: str) -> bool | None:
     normalized = content.strip().lower().rstrip("。.!！?？")
     if normalized in APPROVE_WORDS:
@@ -1247,6 +1320,11 @@ def _sse(payload: dict) -> str:
 
 
 def _persist_session(store, session: Session) -> None:
+    quality_store = get_task_quality_store()
+    for message in session.messages:
+        task_event = (message.metadata or {}).get("task_event")
+        if task_event:
+            quality_store.upsert_task_event(task_event, session_id=session.id)
     if hasattr(store, "save"):
         store.save(session)
         return

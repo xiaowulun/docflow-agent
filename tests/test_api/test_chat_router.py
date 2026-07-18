@@ -5,6 +5,7 @@ import pytest
 
 from apps.api.app.routers import chat as chat_router
 from apps.api.app.services.session_store import SessionStore
+from apps.api.app.services.task_quality_store import TaskQualityStore
 from packages.schemas.conversation import Message, Session, SessionStatus
 
 
@@ -86,6 +87,47 @@ def test_confirm_session_task_handles_pending_chat_file_write(
 
     assert calls == [expected_text]
     assert response["message"]["metadata"]["task_event"]["status"] == expected_status
+
+
+def test_task_feedback_is_persisted_and_available_with_quality(tmp_path, monkeypatch):
+    store = SessionStore(storage_dir=tmp_path / "sessions")
+    quality_store = TaskQualityStore(database_path=tmp_path / "quality.db")
+    session = store.create(Session(title="test", model="m"))
+    session.messages.append(
+        Message(
+            role="assistant",
+            content="已完成",
+            metadata={
+                "task_event": {
+                    "task_id": "task-quality-1",
+                    "status": "done",
+                    "result": {
+                        "success": True,
+                        "verification": {
+                            "passed": True,
+                            "checks": [{"name": "document_quality", "passed": True}],
+                        },
+                    },
+                }
+            },
+        )
+    )
+    store.save(session)
+    monkeypatch.setattr(chat_router, "get_session_store", lambda: store)
+    monkeypatch.setattr(chat_router, "get_task_quality_store", lambda: quality_store)
+
+    feedback = asyncio.run(
+        chat_router.submit_task_feedback(
+            session.id,
+            "task-quality-1",
+            chat_router.TaskFeedbackRequest(category="formatting", comment="封面标题太长"),
+        )
+    )
+    quality = asyncio.run(chat_router.get_task_quality(session.id, "task-quality-1"))
+
+    assert feedback["category"] == "formatting"
+    assert quality["verification_passed"] is True
+    assert quality["feedback"][0]["comment"] == "封面标题太长"
 
 
 def test_send_message_stream_confirms_pending_chat_file_write_without_office_fallback(
@@ -684,7 +726,7 @@ def test_confirm_session_task_stream_emits_executing_event(tmp_path, monkeypatch
         def stream_complete_pending_office_task(self, session, pending_message, started_at):
             yield '\0TASK_EVENT:{"task_id":"task-123","status":"executing","message":"执行中..."}\0'
             yield '\0TASK_EVENT:{"task_id":"task-123","status":"done","message":"完成"}\0'
-            yield '\0DONE\0'
+            yield "\0DONE\0"
 
         def reject_pending_office_task(self, pending_message, started_at):
             return Message(
@@ -739,7 +781,7 @@ def test_confirm_session_task_stream_can_reject(tmp_path, monkeypatch):
     class StubAgent:
         def stream_complete_pending_office_task(self, session, pending_message, started_at):
             yield '\0TASK_EVENT:{"task_id":"task-123","status":"executing"}\0'
-            yield '\0DONE\0'
+            yield "\0DONE\0"
 
         def reject_pending_office_task(self, pending_message, started_at):
             return Message(
@@ -780,19 +822,20 @@ def test_get_task_status_returns_active_task(tmp_path, monkeypatch):
     store.update(session.id)
 
     # 更新活跃任务状态
-    update_active_task("task-123", {
-        "task_id": "task-123",
-        "status": "executing",
-        "progress_percent": 50,
-        "current_tool": "create_pptx",
-    })
+    update_active_task(
+        "task-123",
+        {
+            "task_id": "task-123",
+            "status": "executing",
+            "progress_percent": 50,
+            "current_tool": "create_pptx",
+        },
+    )
 
     monkeypatch.setattr(chat_router, "get_session_store", lambda: store)
 
     # 查询任务状态
-    result = asyncio.run(
-        chat_router.get_task_status(session.id, "task-123")
-    )
+    result = asyncio.run(chat_router.get_task_status(session.id, "task-123"))
 
     assert result["task_id"] == "task-123"
     assert result["status"] == "executing"
@@ -824,9 +867,7 @@ def test_get_task_status_falls_back_to_message_history(tmp_path, monkeypatch):
     monkeypatch.setattr(chat_router, "get_session_store", lambda: store)
 
     # 查询任务状态
-    result = asyncio.run(
-        chat_router.get_task_status(session.id, "task-456")
-    )
+    result = asyncio.run(chat_router.get_task_status(session.id, "task-456"))
 
     assert result["task_id"] == "task-456"
     assert result["status"] == "done"
@@ -842,8 +883,6 @@ def test_get_task_status_returns_404_for_missing_task(tmp_path, monkeypatch):
 
     # 查询不存在的任务状态
     with pytest.raises(chat_router.HTTPException) as exc_info:
-        asyncio.run(
-            chat_router.get_task_status(session.id, "nonexistent-task")
-        )
+        asyncio.run(chat_router.get_task_status(session.id, "nonexistent-task"))
 
     assert exc_info.value.status_code == 404

@@ -2,9 +2,10 @@
 Task Service - 任务业务逻辑
 
 封装任务相关的业务逻辑，供路由层调用。
-后续可接入 SQLite 持久化。
+任务快照与质量记录由 SQLite 持久化，运行时对象仍只负责当前执行。
 """
 
+from apps.api.app.services.task_quality_store import TaskQualityStore, get_task_quality_store
 from packages.agent_core.orchestrator import Orchestrator
 from packages.agent_core.task_runtime import get_task_runtime_registry
 from packages.schemas.task import Task, TaskStatus
@@ -13,10 +14,12 @@ from packages.schemas.task import Task, TaskStatus
 class TaskService:
     """任务服务"""
 
-    def __init__(self):
+    def __init__(self, quality_store: TaskQualityStore | None = None):
         self._runtime = get_task_runtime_registry()
+        self._quality_store = quality_store or get_task_quality_store()
 
     def _resolve_or_restore(self, task_id: str, task_snapshot: dict | None = None) -> Orchestrator:
+        task_snapshot = task_snapshot or self._quality_store.get_task_snapshot(task_id)
         orchestrator = self._runtime.resolve(task_id, task_snapshot)
         if not orchestrator:
             raise ValueError(f"Task {task_id} not found")
@@ -57,15 +60,11 @@ class TaskService:
             "artifact_kind": "document",
             "input_sources": self._input_sources(current_task),
             "plan_display": (
-                plan_display
-                if plan_display is not None
-                else orchestrator.get_plan_display(task_id)
+                plan_display if plan_display is not None else orchestrator.get_plan_display(task_id)
             ),
             "error": current_task.error_message if current_task else None,
             "task_snapshot": (
-                orchestrator.snapshot_task(task_id)
-                if current_task is not None
-                else None
+                orchestrator.snapshot_task(task_id) if current_task is not None else None
             ),
         }
         if message is not None:
@@ -90,12 +89,14 @@ class TaskService:
         planned_task = orchestrator.get_task(task.task_id) or task
 
         self._runtime.register(task.task_id, orchestrator)
-        return self._build_task_response(
+        response = self._build_task_response(
             orchestrator,
             task.task_id,
             task=planned_task,
             needs_confirmation=plan.needs_confirmation(),
         )
+        self._persist_response(response)
+        return response
 
     def confirm_and_execute(
         self,
@@ -110,53 +111,64 @@ class TaskService:
         if not confirmed:
             confirmation_request = orchestrator.reject_confirmation(task_id)
             task = orchestrator.get_task(task_id)
-            return self._build_task_response(
+            response = self._build_task_response(
                 orchestrator,
                 task_id,
                 task=task,
                 confirmation_request=(
-                    confirmation_request.model_dump()
-                    if confirmation_request
-                    else None
+                    confirmation_request.model_dump() if confirmation_request else None
                 ),
             )
+            self._persist_response(response)
+            return response
 
         confirmed_request = orchestrator.confirm(task_id)
         task = orchestrator.get_task(task_id)
         if task is None:
             raise ValueError(f"Task {task_id} not found")
 
-        if (
-            confirmed_request
-            and confirmed_request.kind == "ambiguity_resolution"
-        ):
+        if confirmed_request and confirmed_request.kind == "ambiguity_resolution":
             plan = orchestrator.resume(task_id, user_input=user_input)
             resumed_task = orchestrator.get_task(task_id)
             if resumed_task is None:
                 raise ValueError(f"Task {task_id} not found")
-            return self._build_task_response(
+            response = self._build_task_response(
                 orchestrator,
                 task_id,
                 task=resumed_task,
                 message="Ambiguity resolved, task replanned.",
                 needs_confirmation=plan.needs_confirmation(),
             )
+            self._persist_response(response)
+            return response
 
         if task.status != TaskStatus.EXECUTING:
-            return self._build_task_response(orchestrator, task_id, task=task)
+            response = self._build_task_response(orchestrator, task_id, task=task)
+            self._persist_response(response)
+            return response
 
         result = orchestrator.execute(task_id)
         finished_task = orchestrator.get_task(task_id)
-        return self._build_task_response(
+        response = self._build_task_response(
             orchestrator,
             task_id,
             task=finished_task,
             result=result,
         )
+        self._persist_response(response)
+        return response
+
+    def _persist_response(self, response: dict) -> None:
+        self._quality_store.upsert_task_event(response)
 
     def get_task(self, task_id: str) -> Task | None:
         """获取任务"""
         orchestrator = self._runtime.get(task_id)
+        if not orchestrator:
+            try:
+                orchestrator = self._resolve_or_restore(task_id)
+            except ValueError:
+                return None
         if not orchestrator:
             return None
         return orchestrator.get_task(task_id)
@@ -164,6 +176,11 @@ class TaskService:
     def get_audit_log(self, task_id: str):
         """获取任务审计日志"""
         orchestrator = self._runtime.get(task_id)
+        if not orchestrator:
+            try:
+                orchestrator = self._resolve_or_restore(task_id)
+            except ValueError:
+                return None
         if not orchestrator:
             return None
         return orchestrator.get_audit_log(task_id)
