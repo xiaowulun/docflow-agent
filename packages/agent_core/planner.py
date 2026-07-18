@@ -9,7 +9,7 @@ import json
 
 from openai import OpenAI
 
-from config import settings
+from config import llm_completion_options, settings
 from packages.schemas.file import FileAnalysis
 from packages.schemas.plan import Action, ActionType, ExecutionPlan
 from packages.schemas.task import TaskType
@@ -128,6 +128,9 @@ def generate_plan(
 请生成执行计划。"""
 
     # 调用 LLM
+    options = llm_completion_options()
+    if settings.llm_thinking_mode.strip().lower() == "disabled":
+        options["temperature"] = 0
     response = client.chat.completions.create(
         model=settings.llm_model,
         messages=[
@@ -135,7 +138,7 @@ def generate_plan(
             {"role": "user", "content": prompt},
         ],
         response_format={"type": "json_object"},
-        temperature=0,
+        **options,
     )
 
     # 解析响应

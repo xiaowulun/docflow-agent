@@ -26,18 +26,8 @@ interface StatePanelProps {
   liveTaskEvent?: TaskEvent | null;
 }
 
-function isClarificationTask(taskEvent: TaskEvent | null | undefined): boolean {
-  if (!taskEvent) return false;
-  if (taskEvent.confirmation_request?.kind === "ambiguity_resolution") return true;
-  if (taskEvent.task_id?.includes("_clarify")) return true;
-  if (taskEvent.task_type?.includes("需求确认")) return true;
-  return false;
-}
-
 function shouldShowInStatePanel(taskEvent: TaskEvent | null | undefined): taskEvent is TaskEvent {
-  if (!taskEvent?.task_id) return false;
-  if (taskEvent.runtime_mode && taskEvent.runtime_mode !== "document") return false;
-  return !isClarificationTask(taskEvent);
+  return Boolean(taskEvent?.task_id);
 }
 
 function getTaskDisplayTitle(task: TaskEvent): string {
@@ -50,11 +40,38 @@ function getTaskDisplayTitle(task: TaskEvent): string {
 }
 
 function getTaskFileType(task: TaskEvent): string {
-  const outputFormat = task.output_target?.output_format || task.result?.output_files?.[0]?.output_format || "";
+  const outputFormat =
+    task.output_target?.output_format ||
+    task.result?.output_files?.[0]?.output_format ||
+    task.artifact_kind ||
+    "";
   return outputFormat ? outputFormat.toUpperCase() : "DOC";
 }
 
-function getProgress(steps: TaskStepState[]): number {
+function getFallbackSteps(status: string, artifactKind?: string): TaskStepState[] {
+  const composeLabel = artifactKind === "pptx" ? "生成演示文稿" : "生成文档成品";
+  const labels = ["确认主题与范围", "检索外部资料", "结构化整理", composeLabel, "落盘与结果校验"];
+  if (status === "done") return labels.map((label) => ({ label, status: "done" }));
+  if (status === "failed") {
+    return labels.map((label, index) => ({
+      label,
+      status: index === labels.length - 1 ? "failed" : "done",
+    }));
+  }
+  if (status === "awaiting_confirm") {
+    return labels.map((label, index) => ({
+      label,
+      status: index < 3 ? "done" : "pending",
+    }));
+  }
+  return labels.map((label, index) => ({
+    label,
+    status: index < 3 ? "done" : index === 3 ? "active" : "pending",
+  }));
+}
+
+function getProgress(steps: TaskStepState[], status: string): number {
+  if (status === "done") return 100;
   if (steps.length === 0) return 0;
   const completed = steps.filter((step) => step.status === "done").length;
   const active = steps.some((step) => step.status === "active") ? 0.5 : 0;
@@ -146,8 +163,12 @@ export default function StatePanel({
   }, [liveTaskEvent, session]);
 
   const currentTask = taskHistory[0] || null;
-  const steps = currentTask?.steps ?? [];
-  const progress = getProgress(steps);
+  const steps = currentTask
+    ? currentTask.steps?.length
+      ? currentTask.steps
+      : getFallbackSteps(currentTask.status, currentTask.artifact_kind)
+    : [];
+  const progress = getProgress(steps, currentTask?.status || "");
   const currentStep = getCurrentStepMeta(steps);
   const fileType = currentTask ? getTaskFileType(currentTask) : "DOC";
   const taskOutputFile =

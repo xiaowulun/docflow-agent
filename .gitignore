@@ -49,6 +49,7 @@ Thumbs.db
 # 缓存和构建产物
 .codegraph/
 .agents/
+.pet-runs/
 *.tsbuildinfo
 create_files/
 

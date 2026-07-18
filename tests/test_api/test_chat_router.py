@@ -163,6 +163,152 @@ def test_send_message_stream_confirms_pending_chat_file_write_without_office_fal
     assert "office_docx_" not in body
 
 
+def test_find_pending_task_message_prefers_exact_task_id():
+    session = Session(title="test", model="m")
+    session.messages.extend(
+        [
+            Message(
+                role="assistant",
+                content="第一个任务",
+                metadata={"task_event": {"task_id": "task-1", "status": "awaiting_confirm"}},
+            ),
+            Message(
+                role="assistant",
+                content="第二个任务",
+                metadata={"task_event": {"task_id": "task-2", "status": "awaiting_confirm"}},
+            ),
+        ]
+    )
+
+    matched = chat_router._find_pending_task_message(session, task_id="task-1")
+
+    assert matched is not None
+    assert matched.metadata["task_event"]["task_id"] == "task-1"
+
+
+def test_live_task_event_preserves_pending_ppt_output_metadata():
+    event = chat_router._build_live_task_event(
+        task_id="ppt-task",
+        status="analyzing",
+        task_type="资料增强型PPT需求确认",
+        message="正在根据补充重新分析",
+        previous_task={
+            "artifact_kind": "pptx",
+            "output_target": {"title": "A股市场分析", "output_format": "pptx"},
+            "input_sources": [{"kind": "user_request", "label": "用户需求"}],
+        },
+    )
+
+    assert event["artifact_kind"] == "pptx"
+    assert event["output_target"]["output_format"] == "pptx"
+    assert event["output_target"]["title"] == "A股市场分析"
+
+
+def test_send_message_stream_direct_office_without_topic_does_not_emit_fake_task(
+    tmp_path,
+    monkeypatch,
+):
+    store = SessionStore(storage_dir=tmp_path / "sessions")
+    session = store.create(Session(title="test", model="m"))
+    store.update(session.id)
+
+    class StubAgent:
+        def _resolve_direct_document_request(self, _session, _content):
+            return None, None
+
+    monkeypatch.setattr(chat_router, "get_session_store", lambda: store)
+    monkeypatch.setattr(chat_router, "get_agent", lambda: StubAgent())
+
+    response = asyncio.run(
+        chat_router.send_message_stream(
+            session.id,
+            chat_router.SendMessageRequest(content="帮我生成一个 PPT"),
+        )
+    )
+
+    chunks = []
+    while True:
+        try:
+            chunks.append(asyncio.run(response.body_iterator.__anext__()))
+        except StopAsyncIteration:
+            break
+
+    body = "".join(chunks)
+    assert "task_event" not in body
+    assert "我还没拿到足够信息来生成文件，请补充主题。" in body
+
+
+def test_confirm_session_task_stream_handles_uploaded_document_task_without_office_fallback(
+    tmp_path,
+    monkeypatch,
+):
+    store = SessionStore(storage_dir=tmp_path / "sessions")
+    session = store.create(Session(title="test", model="m"))
+    session.messages.append(
+        Message(
+            role="assistant",
+            content="文档任务候选计划，等待确认。",
+            metadata={
+                "task_event": {
+                    "task_id": "upload-task-123",
+                    "status": "awaiting_confirm",
+                    "task_type": "word_write",
+                    "runtime_mode": "document",
+                    "task_snapshot": {"task": {"task_id": "upload-task-123"}},
+                    "confirmation_request": {"kind": "plan_review"},
+                },
+            },
+        )
+    )
+    store.update(session.id)
+
+    class StubService:
+        def confirm_and_execute(self, task_id, confirmed, user_input=None, task_snapshot=None):
+            assert task_id == "upload-task-123"
+            assert confirmed is True
+            assert task_snapshot == {"task": {"task_id": "upload-task-123"}}
+            return {
+                "task_id": task_id,
+                "status": "done",
+                "task_type": "word_write",
+                "runtime_mode": "document",
+                "execution_path": "document_from_context",
+                "artifact_kind": "document",
+                "task_snapshot": {"task": {"task_id": task_id, "status": "done"}},
+                "result": {"success": True},
+            }
+
+    class StubAgent:
+        def stream_complete_pending_office_task(self, *_args):
+            raise AssertionError("上传文档任务不应走 Office fallback")
+
+        def reject_pending_office_task(self, *_args):
+            raise AssertionError("上传文档任务不应走 Office fallback")
+
+    monkeypatch.setattr(chat_router, "get_session_store", lambda: store)
+    monkeypatch.setattr(chat_router, "get_task_service", lambda: StubService())
+    monkeypatch.setattr(chat_router, "get_agent", lambda: StubAgent())
+
+    response = asyncio.run(
+        chat_router.confirm_session_task_stream(
+            session.id,
+            "upload-task-123",
+            chat_router.ConfirmSessionTaskRequest(confirmed=True, user_input="确认"),
+        )
+    )
+
+    chunks = []
+    while True:
+        try:
+            chunks.append(asyncio.run(response.body_iterator.__anext__()))
+        except StopAsyncIteration:
+            break
+
+    body = "".join(chunks)
+    assert "upload-task-123" in body
+    assert "done" in body
+
+
 def test_maybe_handle_task_message_routes_office_clarification_followup(monkeypatch):
     session = Session(title="test", model="m")
     session.messages.append(
@@ -218,6 +364,66 @@ def test_maybe_handle_task_message_routes_office_clarification_followup(monkeypa
     assert session.messages[-2].role == "user"
     assert session.messages[-2].content == "把第4页换成具体数据"
     assert session.messages[-1].role == "assistant"
+
+
+def test_clarification_followup_streams_analyzing_before_replanning(tmp_path, monkeypatch):
+    store = SessionStore(storage_dir=tmp_path / "sessions")
+    session = store.create(Session(title="test", model="m"))
+    session.messages.append(
+        Message(
+            role="assistant",
+            content="请补充时间范围。",
+            metadata={
+                "task_event": {
+                    "task_id": "clarify-1",
+                    "status": "awaiting_confirm",
+                    "task_type": "PPT 需求确认",
+                    "plan_display": "等待范围确认",
+                    "confirmation_request": {"kind": "ambiguity_resolution"},
+                },
+                "office_clarification_payload": {
+                    "orchestrator_task_id": "clarify-1",
+                    "doc_kind": "ppt",
+                    "topic": "A股市场分析",
+                    "focus": "research",
+                    "original_user_input": "做一份 A股市场分析 PPT",
+                },
+            },
+        )
+    )
+    store.update(session.id)
+
+    class StubAgent:
+        def stream_resume_pending_office_clarification(self, *_args):
+            event = {"task_id": "clarify-1", "status": "awaiting_confirm", "steps": []}
+            yield f"\0TASK_EVENT:{json.dumps(event)}\0"
+            yield "已重新生成计划。"
+            yield "\0DONE\0"
+
+    monkeypatch.setattr(chat_router, "get_session_store", lambda: store)
+    monkeypatch.setattr(chat_router, "get_agent", lambda: StubAgent())
+
+    response = asyncio.run(
+        chat_router.send_message_stream(
+            session.id,
+            chat_router.SendMessageRequest(content="做 2026 年截至目前的数据版"),
+        )
+    )
+    chunks = []
+    while True:
+        try:
+            chunks.append(asyncio.run(response.body_iterator.__anext__()))
+        except StopAsyncIteration:
+            break
+
+    task_events = [
+        json.loads(line[6:])["task"]
+        for chunk in chunks
+        for line in chunk.splitlines()
+        if line.startswith("data: ") and json.loads(line[6:]).get("type") == "task_event"
+    ]
+    assert [event["status"] for event in task_events] == ["analyzing", "awaiting_confirm"]
+    assert task_events[0]["steps"][1]["status"] == "active"
 
 
 def test_maybe_handle_task_message_can_reject_office_clarification():

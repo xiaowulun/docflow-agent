@@ -20,6 +20,9 @@ class Settings(BaseSettings):
     llm_api_key: str = ""
     llm_base_url: str = "https://api.deepseek.com"
     llm_model: str = "deepseek-chat"
+    # 日日新 deepseek-v4-flash 已验证支持该模式；默认开启，仍可用环境变量关闭。
+    llm_thinking_mode: str = "enabled"
+    llm_reasoning_effort: str = "high"
 
     # 存储路径（使用绝对路径，避免 cwd 变化导致找不到文件）
     storage_dir: Path = _PROJECT_ROOT / "storage/files"
@@ -56,3 +59,17 @@ class Settings(BaseSettings):
 
 # 全局单例
 settings = Settings()
+
+
+def llm_completion_options() -> dict:
+    """Return compatible DeepSeek V4 thinking controls for OpenAI-style clients."""
+    mode = settings.llm_thinking_mode.strip().lower()
+    if mode not in {"enabled", "disabled"}:
+        raise ValueError("LLM_THINKING_MODE must be 'enabled' or 'disabled'")
+    options = {"extra_body": {"thinking": {"type": mode}}}
+    if mode == "enabled":
+        effort = settings.llm_reasoning_effort.strip().lower()
+        if effort not in {"high", "max"}:
+            raise ValueError("LLM_REASONING_EFFORT must be 'high' or 'max'")
+        options["reasoning_effort"] = effort
+    return options

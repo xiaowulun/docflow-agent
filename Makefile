@@ -1,4 +1,4 @@
-.PHONY: install dev run-api test lint clean
+.PHONY: install dev run-api dev-all dev-stop test lint clean
 
 PYTHON := ./.venv/bin/python
 PIP := $(PYTHON) -m pip
@@ -6,6 +6,7 @@ PYTEST := $(PYTHON) -m pytest
 RUFF := ./.venv/bin/ruff
 UVICORN := $(PYTHON) -m uvicorn
 PORT ?= 8000
+HOST ?= 127.0.0.1
 
 # 安装依赖
 install:
@@ -17,7 +18,15 @@ dev:
 
 # 启动 API 服务
 run-api:
-	$(UVICORN) apps.api.app.main:app --reload --port $(PORT)
+	$(UVICORN) apps.api.app.main:app --reload --host $(HOST) --port $(PORT)
+
+# 一键启动前后端
+dev-all:
+	bash ./scripts/dev.sh
+
+# 一键停止前后端
+dev-stop:
+	bash ./scripts/dev-stop.sh
 
 # 运行测试
 test:

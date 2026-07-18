@@ -9,10 +9,11 @@ Verifier - 校验器
 """
 
 from pathlib import Path
+
 from pydantic import BaseModel, Field
 
-from packages.schemas.plan import ExecutionPlan
 from packages.agent_core.executor import ExecutionResult
+from packages.schemas.plan import ExecutionPlan
 
 
 class VerificationResult:
@@ -24,11 +25,13 @@ class VerificationResult:
 
     def add_check(self, name: str, passed: bool, detail: str = ""):
         """添加检查项"""
-        self.checks.append({
-            "name": name,
-            "passed": passed,
-            "detail": detail,
-        })
+        self.checks.append(
+            {
+                "name": name,
+                "passed": passed,
+                "detail": detail,
+            }
+        )
         if not passed:
             self.passed = False
 
@@ -97,7 +100,9 @@ def verify_results(
 class VisualCheck(BaseModel):
     """单个视觉检查项"""
 
-    check_type: str  # "text_overflow", "title_wrap", "element_overlap", "excessive_whitespace", "small_font", "low_contrast", "layout_repetition"
+    # text_overflow, title_wrap, element_overlap, excessive_whitespace,
+    # small_font, low_contrast, layout_repetition
+    check_type: str
     passed: bool
     detail: str
     severity: str = "warning"  # "error" | "warning"
@@ -119,11 +124,13 @@ def detect_slide_repetition(slides: list[dict]) -> list[dict]:
         for j in range(i + 1, min(i + 3, len(slides))):
             similarity = _calculate_slide_similarity(slides[i], slides[j])
             if similarity > 0.7:
-                repetitions.append({
-                    "slide1": i,
-                    "slide2": j,
-                    "similarity": similarity,
-                })
+                repetitions.append(
+                    {
+                        "slide1": i,
+                        "slide2": j,
+                        "similarity": similarity,
+                    }
+                )
     return repetitions
 
 
@@ -160,7 +167,20 @@ def _text_similarity(text1: str, text2: str) -> float:
 def validate_slide_content(slide: dict) -> list[str]:
     """验证单页内容质量，返回问题列表"""
     issues = []
-    content_str = str(slide)
+    # A slide's ``items`` field is intentionally a list: the renderer turns it
+    # into separate visual bullets.  Stringifying the whole dict makes every
+    # legitimate slide look like it contains a pasted Python/JSON list.  Only
+    # inspect textual slide values for pasted serialization markers.
+    text_values = [value for value in slide.values() if isinstance(value, str)]
+    content_str = "\n".join(text_values)
+
+    if any(
+        marker in content_str.lower()
+        for marker in ("展开全部", "免费复制", "image ", "%203%", "%208%")
+    ):
+        issues.append("包含网页噪声，不能作为交付内容")
+    if "['" in content_str or '["' in content_str:
+        issues.append("包含序列化列表，需转换为可读的页面元素")
 
     # 检查最少有效信息
     has_indicator = any(kw in content_str for kw in ["%", "万", "亿", "增长", "下降", "提升"])
@@ -212,11 +232,13 @@ def verify_pptx_visual(slides: list[dict]) -> list[VisualVerificationResult]:
             if not repetition_check.passed:
                 slide_passed = False
 
-        results.append(VisualVerificationResult(
-            slide_number=i + 1,
-            checks=slide_checks,
-            passed=slide_passed,
-        ))
+        results.append(
+            VisualVerificationResult(
+                slide_number=i + 1,
+                checks=slide_checks,
+                passed=slide_passed,
+            )
+        )
 
     return results
 
@@ -225,7 +247,7 @@ def _check_title_wrap(slide: dict) -> VisualCheck:
     """检测标题是否换行"""
     title = slide.get("title", "")
     # 中文字符按2个字符计算
-    char_count = len(title) + sum(1 for c in title if '一' <= c <= '鿿')
+    char_count = len(title) + sum(1 for c in title if "一" <= c <= "鿿")
     if char_count > 30:  # 标题超过30个字符可能换行
         return VisualCheck(
             check_type="title_wrap",
@@ -250,7 +272,12 @@ def _check_excessive_whitespace(slide: dict) -> VisualCheck:
             severity="warning",
             auto_fix_suggestion="增加内容或调整布局",
         )
-    return VisualCheck(check_type="excessive_whitespace", passed=True, detail="", severity="warning")
+    return VisualCheck(
+        check_type="excessive_whitespace",
+        passed=True,
+        detail="",
+        severity="warning",
+    )
 
 
 def _check_font_size(slide: dict) -> VisualCheck:
@@ -309,7 +336,7 @@ def verify_pptx_quality(file_path: str, expected_pages: int | None = None) -> di
     issues = []
 
     try:
-        from packages.tooling.officecli.pptx import view_pptx, validate_pptx
+        from packages.tooling.officecli.pptx import validate_pptx, view_pptx
 
         # 获取大纲
         outline = view_pptx(file_path, "outline")
@@ -333,7 +360,7 @@ def verify_pptx_quality(file_path: str, expected_pages: int | None = None) -> di
             issues.append("PPT 中有标题被异常截断")
 
         # 检查内容是否为空
-        if _has_empty_content(outline):
+        if _has_empty_content(text_view):
             issues.append("PPT 中有页面内容为空")
 
         # 检查验证结果
@@ -346,7 +373,7 @@ def verify_pptx_quality(file_path: str, expected_pages: int | None = None) -> di
     return {
         "passed": len(issues) == 0,
         "issues": issues,
-        "actual_pages": actual_pages if 'actual_pages' in locals() else 0,
+        "actual_pages": actual_pages if "actual_pages" in locals() else 0,
     }
 
 
@@ -355,7 +382,7 @@ def verify_docx_quality(file_path: str) -> dict:
     issues = []
 
     try:
-        from packages.tooling.officecli.docx import view_docx, validate_docx
+        from packages.tooling.officecli.docx import validate_docx, view_docx
 
         # 获取文档内容
         text_view = view_docx(file_path, "text")
@@ -366,7 +393,7 @@ def verify_docx_quality(file_path: str) -> dict:
             issues.append("Word 文档中仍有未替换的占位符")
 
         # 检查内容是否为空
-        content = (text_view.get("data") or {}).get("text", "")
+        content = _extract_docx_text(text_view)
         if len(content.strip()) < 100:
             issues.append("Word 文档内容过少")
 
@@ -381,6 +408,22 @@ def verify_docx_quality(file_path: str) -> dict:
         "passed": len(issues) == 0,
         "issues": issues,
     }
+
+
+def _extract_docx_text(text_view: dict) -> str:
+    """Normalize OfficeCLI text-mode output across supported response shapes."""
+    data = text_view.get("data") or {}
+    direct_text = data.get("text") if isinstance(data, dict) else ""
+    if isinstance(direct_text, str) and direct_text.strip():
+        return direct_text
+    if not isinstance(data, dict):
+        return ""
+    elements = data.get("elements") or []
+    return "\n".join(
+        str(element.get("text") or "").strip()
+        for element in elements
+        if isinstance(element, dict) and str(element.get("text") or "").strip()
+    )
 
 
 def _has_placeholder_text(text_view: dict) -> bool:
@@ -408,14 +451,18 @@ def _has_truncated_titles(outline: dict) -> bool:
     return False
 
 
-def _has_empty_content(outline: dict) -> bool:
-    """检查是否有空内容页面"""
-    slides = (outline.get("data") or {}).get("slides", [])
+def _has_empty_content(text_view: dict) -> bool:
+    """Check the text view because PPT outlines do not expose a ``body`` field."""
+    slides = (text_view.get("data") or {}).get("slides", [])
     for slide in slides:
-        body = slide.get("body", "")
-        # 跳过封面页
-        if slide.get("isCover"):
-            continue
-        if not body or len(body.strip()) < 10:
+        texts = slide.get("texts") if isinstance(slide, dict) else None
+        if not isinstance(texts, list):
+            return True
+        substantive_text = [
+            str(text).strip()
+            for text in texts
+            if len(str(text).strip()) >= 2 and not str(text).strip().isdigit()
+        ]
+        if not substantive_text:
             return True
     return False

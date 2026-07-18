@@ -9,23 +9,113 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from packages.agent_core.document_intent import HybridDocumentIntentResolver
+from packages.agent_core.document_planning import SemanticDocumentPlanner
 from packages.schemas.conversation import ResearchArtifact, Session
+from packages.schemas.document_intent import DocumentRequestKind
+from packages.schemas.document_job import DocumentFormat
 
 
 class OfficeRequestResolver:
     def __init__(self, owner: Any):
         self._owner = owner
+        self._intent_resolver = HybridDocumentIntentResolver(self._infer_intent_with_llm)
+        self._semantic_planner = SemanticDocumentPlanner(self._infer_intent_with_llm)
+
+    def _infer_intent_with_llm(self, prompt: str) -> str | None:
+        """Use the configured chat model as an optional constrained classifier."""
+        client = getattr(self._owner, "client", None)
+        model = getattr(self._owner, "model", None)
+        if client is None or not model:
+            return None
+        try:
+            # Intent classification is optional.  It must never hold the direct
+            # document path hostage when the configured provider is slow.
+            request_client = (
+                client.with_options(timeout=8, max_retries=0)
+                if hasattr(client, "with_options")
+                else client
+            )
+            options = self._owner._completion_options(temperature=0)
+            response = request_client.chat.completions.create(
+                model=model,
+                messages=[{"role": "system", "content": prompt}],
+                max_tokens=500,
+                **options,
+            )
+            return response.choices[0].message.content
+        except Exception:
+            return None
+
+    def classify_document_intent(
+        self,
+        *,
+        user_input: str,
+        doc_kind: str,
+        topic: str,
+        focus: str,
+    ) -> dict:
+        output_format = DocumentFormat.PPTX if doc_kind == "ppt" else DocumentFormat.DOCX
+        return self._intent_resolver.resolve(
+            user_input=user_input,
+            output_format=output_format,
+            topic=topic,
+            focus=focus,
+        ).model_dump(mode="json")
+
+    def plan_document_semantics(
+        self,
+        *,
+        topic: str,
+        doc_kind: str,
+        document_intent: dict,
+    ) -> dict:
+        """Return a constrained LLM-first plan for research and section coverage."""
+        output_format = DocumentFormat.PPTX if doc_kind == "ppt" else DocumentFormat.DOCX
+        try:
+            request_kind = DocumentRequestKind(
+                str(document_intent.get("request_kind") or "general")
+            )
+        except ValueError:
+            request_kind = DocumentRequestKind.GENERAL
+        return self._semantic_planner.plan(
+            topic=topic,
+            output_format=output_format,
+            request_kind=request_kind,
+        ).model_dump(mode="json")
 
     def is_placeholder_topic(self, topic: str) -> bool:
-        normalized = re.sub(r"\s+", "", str(topic or "")).strip("《》\"'""`").lower()
+        normalized = re.sub(r"\s+", "", str(topic or "")).strip("《》\"'`").lower()
         if not normalized:
             return True
         # 常见的占位符主题
         placeholders = [
-            "一个", "一份", "个", "版", "word", "docx", "doc", "pptx", "ppt",
-            "powerpoint", "pdf", "文档", "报告", "幻灯片", "通用文档", "通用报告",
-            "通用ppt", "通用主题", "办公文档", "演示文稿", "汇报材料", "主题汇报",
-            "工作", "工作汇报", "工作总结", "工作报告",  # 添加这些常见但无意义的主题
+            "一个",
+            "一份",
+            "个",
+            "版",
+            "word",
+            "docx",
+            "doc",
+            "pptx",
+            "ppt",
+            "powerpoint",
+            "pdf",
+            "文档",
+            "报告",
+            "幻灯片",
+            "通用文档",
+            "通用报告",
+            "通用ppt",
+            "通用主题",
+            "办公文档",
+            "演示文稿",
+            "汇报材料",
+            "主题汇报",
+            "工作",
+            "工作汇报",
+            "工作总结",
+            "工作报告",  # 添加这些常见但无意义的主题
         ]
         conversational_fillers = {"那就", "不对", "不对想", "就", "还是", "然后", "我想", "想做"}
         return normalized in placeholders or normalized in conversational_fillers
@@ -114,7 +204,7 @@ class OfficeRequestResolver:
 
     def clean_presentation_topic(self, topic: str) -> str:
         cleaned = str(topic or "")
-        cleaned = re.sub(r"^(帮我|请|麻烦你|给我)", "", cleaned).strip(" ，。,:："'"'"")
+        cleaned = re.sub(r"^(帮我|请|麻烦你|给我)", "", cleaned).strip(' ，。,:："')
         cleaned = re.sub(r"^(当前的|现在的|这个|这份|上一版的|上一份的)\s*", "", cleaned)
         cleaned = re.sub(r"^(?:一个|一份)\s*", "", cleaned)
         cleaned = re.sub(r"^(?:给|向).{0,12}?(?:汇报|展示|演讲|分享|路演|答辩)的?", "", cleaned)
@@ -132,6 +222,9 @@ class OfficeRequestResolver:
         )
         cleaned = re.sub(r"(要|做得|风格|颜色|排版|格式).*$", "", cleaned).strip(" ，。,:：")
         cleaned = re.sub(r"^(?:关于|的)\s*", "", cleaned).strip(" ，。,:：")
+        # “这个报告是《主题》”中的“是”是连接词，不能成为标题的一部分。
+        cleaned = re.sub(r"^(?:主题|内容|报告)?是\s*", "", cleaned).strip(" ，。,:：")
+        cleaned = cleaned.strip("“”‘’\"'")
         cleaned = re.sub(
             r"(主题汇报|主题报告|研究报告|调研报告|汇报材料)$",
             "",
@@ -144,6 +237,9 @@ class OfficeRequestResolver:
     def extract_direct_ppt_topic(self, user_input: str) -> str | None:
         if not re.search(r"(ppt|PPT|幻灯片|powerpoint)", user_input):
             return None
+        explicit_topic = self._extract_explicit_topic(user_input)
+        if explicit_topic:
+            return explicit_topic
         file_topic = self.extract_topic_from_file_reference(user_input, "ppt")
         if file_topic:
             return file_topic
@@ -153,6 +249,9 @@ class OfficeRequestResolver:
 
         # 改进：先清理动作词和格式词，再提取主题
         cleaned = user_input
+        # A delivery brief often follows "PPT" (for example, audience and page
+        # count). It is not part of the topic and must not pollute research queries.
+        cleaned = re.split(r"(?:ppt|PPT|幻灯片|powerpoint)", cleaned, maxsplit=1)[0]
         cleaned = re.sub(r"^(我现在|我想|想|准备|打算|帮我|请|麻烦你)", "", cleaned)
         cleaned = re.sub(r"(做|制作|生成|创建|写|整理)(一个|一份|个|版)?", "", cleaned)
         cleaned = re.sub(
@@ -170,6 +269,17 @@ class OfficeRequestResolver:
 
         return self.finalize_topic_candidate(cleaned)
 
+    def _extract_explicit_topic(self, user_input: str) -> str | None:
+        """Preserve a user-provided topic before removing request boilerplate."""
+        match = re.search(
+            r"(?:主题|题目|标题)\s*(?:是|为|:|：)?\s*[《“\"']?\s*(.+?)\s*[》”\"']?\s*$",
+            str(user_input or ""),
+            flags=re.IGNORECASE,
+        )
+        if not match:
+            return None
+        return self.finalize_topic_candidate(match.group(1))
+
     def extract_direct_docx_topic(self, user_input: str) -> str | None:
         if not re.search(r"(word|Word|WORD|docx|Docx|文档|报告)", user_input):
             return None
@@ -182,6 +292,7 @@ class OfficeRequestResolver:
 
         # 改进：先清理动作词和格式词，再提取主题
         cleaned = user_input
+        cleaned = re.split(r"(?:word|Word|WORD|docx|Docx)", cleaned, maxsplit=1)[0]
         cleaned = re.sub(r"^(我现在|我想|想|准备|打算|帮我|请|麻烦你)", "", cleaned)
         cleaned = re.sub(r"(做|制作|生成|创建|写|整理)(一个|一份|个|版)?", "", cleaned)
         cleaned = re.sub(
@@ -271,10 +382,17 @@ class OfficeRequestResolver:
             topic,
             doc_kind,
         )
+        document_intent = self.classify_document_intent(
+            user_input=user_input,
+            doc_kind=doc_kind,
+            topic=topic,
+            focus=focus,
+        )
         return {
             "topic": topic,
             "focus": focus,
             "clarification_message": clarification_message,
+            "document_intent": document_intent,
         }
 
     def resolve_office_request_context(
@@ -301,8 +419,28 @@ class OfficeRequestResolver:
         session: Session,
         user_input: str,
     ) -> tuple[str | None, dict | None]:
+        # Resolve the referent before extracting a topic from the raw sentence.
+        # A follow-up such as “少一半表格，整理成 Word” contains output-format
+        # words but no new topic; treating the whole sentence as a topic loses
+        # the user's current draft.
+        resolve_binding = getattr(self._owner, "_resolve_content_binding", None)
+        binding = resolve_binding(session, user_input) if callable(resolve_binding) else None
         hinted_doc_kind: str | None = None
         for doc_kind in self.ordered_document_kinds_for_request(user_input):
+            if binding and binding.get("decision") == "clarify":
+                build_clarification = getattr(
+                    self._owner,
+                    "_build_content_binding_clarification",
+                    None,
+                )
+                if callable(build_clarification):
+                    return doc_kind, build_clarification(doc_kind, binding)
+            if binding and binding.get("decision") == "reuse_current":
+                prepare_bound = getattr(self._owner, "_prepare_bound_content_task_payload", None)
+                if callable(prepare_bound):
+                    payload = prepare_bound(session, user_input, doc_kind, binding)
+                    if payload is not None:
+                        return doc_kind, payload
             payload = self._owner._prepare_office_task_payload(session, user_input, doc_kind)
             if payload is not None:
                 return doc_kind, payload

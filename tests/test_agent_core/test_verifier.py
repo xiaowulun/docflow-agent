@@ -1,12 +1,28 @@
 """Verifier 测试"""
 
 from packages.agent_core.verifier import (
+    _calculate_slide_similarity,
+    _has_empty_content,
+    _text_similarity,
     detect_slide_repetition,
     validate_slide_content,
+    verify_docx_quality,
     verify_pptx_visual,
-    _calculate_slide_similarity,
-    _text_similarity,
 )
+
+
+def test_empty_ppt_content_check_uses_text_view_instead_of_outline_body():
+    assert not _has_empty_content(
+        {
+            "data": {
+                "slides": [
+                    {"texts": ["DOCFLOW", "市场分析"]},
+                    {"texts": ["市场表现", "成交与流动性变化"]},
+                ]
+            }
+        }
+    )
+    assert _has_empty_content({"data": {"slides": [{"texts": ["01"]}]}})
 
 
 def test_detect_slide_repetition_finds_similar_slides():
@@ -75,12 +91,39 @@ def test_validate_slide_content_passes_good_content():
     """测试通过内容质量验证的幻灯片"""
     slide = {
         "title": "AI 对医疗行业的影响",
-        "body": "AI 在医疗领域的应用增长了 30%，例如在影像诊断中，AI 系统可以自动识别病变区域，提高了诊断准确率。",
+        "body": (
+            "AI 在医疗领域的应用增长了 30%，例如在影像诊断中，"
+            "AI 系统可以自动识别病变区域，提高了诊断准确率。"
+        ),
     }
 
     issues = validate_slide_content(slide)
 
     assert len(issues) == 0
+
+
+def test_validate_slide_content_rejects_scraped_noise_and_serialized_lists():
+    slide = {
+        "title": "HALCON 应用案例",
+        "body": "展开全部 Image 85 免费复制代码 %203%208% ['效率提升', '成本降低']",
+    }
+
+    issues = validate_slide_content(slide)
+
+    assert any("网页噪声" in issue for issue in issues)
+    assert any("序列化列表" in issue for issue in issues)
+
+
+def test_validate_slide_content_allows_structured_bullet_items():
+    slide = {
+        "title": "市场结构观察框架",
+        "body": "本页说明市场运行机制，并列出需要持续跟踪的风险变量。",
+        "items": ["估值与盈利", "流动性变化", "政策执行节奏"],
+    }
+
+    issues = validate_slide_content(slide)
+
+    assert not any("序列化列表" in issue for issue in issues)
 
 
 def test_calculate_slide_similarity_returns_high_score_for_similar_slides():
@@ -141,7 +184,9 @@ def test_verify_pptx_visual_checks_title_wrap():
     """测试标题换行检测"""
     slides = [
         {
-            "title": "这是一个非常非常非常非常非常非常非常非常非常非常非常非常非常非常长的标题",  # 超过30字符
+            "title": (
+                "这是一个非常非常非常非常非常非常非常非常非常非常非常非常非常非常长的标题"
+            ),  # 超过30字符
             "body": "内容",
         },
     ]
@@ -150,10 +195,7 @@ def test_verify_pptx_visual_checks_title_wrap():
 
     assert len(results) == 1
     assert not results[0].passed
-    assert any(
-        check.check_type == "title_wrap" and not check.passed
-        for check in results[0].checks
-    )
+    assert any(check.check_type == "title_wrap" and not check.passed for check in results[0].checks)
 
 
 def test_verify_pptx_visual_passes_short_title():
@@ -169,6 +211,25 @@ def test_verify_pptx_visual_passes_short_title():
 
     assert len(results) == 1
     assert results[0].passed
+
+
+def test_docx_quality_counts_text_from_officecli_elements(tmp_path, monkeypatch):
+    output_path = tmp_path / "report.docx"
+    output_path.write_bytes(b"not-empty")
+    long_text = "十章节报告正文" * 30
+
+    monkeypatch.setattr(
+        "packages.tooling.officecli.docx.view_docx",
+        lambda *_args: {"success": True, "data": {"elements": [{"text": long_text}]}},
+    )
+    monkeypatch.setattr(
+        "packages.tooling.officecli.docx.validate_docx",
+        lambda *_args: {"success": True},
+    )
+
+    result = verify_docx_quality(str(output_path))
+
+    assert result["passed"] is True
 
 
 def test_verify_pptx_visual_checks_excessive_whitespace():

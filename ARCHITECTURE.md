@@ -138,6 +138,80 @@ Recommended runtime flow:
 
 `created -> analyzing -> planned -> awaiting_confirm -> executing -> verifying -> done/failed`
 
+### Canonical User-to-Artifact Flow
+
+The following is the only permitted lifecycle for a user request. It is the
+source of truth for routing, persistence, SSE events, and the task panel.
+
+```mermaid
+flowchart TD
+    A[用户输入] --> B{Intent Router}
+    B -->|聊天 / 只读| C[ConversationAgent]
+    C --> D[回复或只读工具结果]
+    C -->|提出文件副作用| E
+    B -->|文档生成 / 修改| E[创建并持久化唯一 Task]
+    E --> F[analyzing: 解析需求、读取输入、可选检索]
+    F --> G{信息是否充分?}
+    G -->|否| H[awaiting_confirm: ambiguity_resolution]
+    H -->|用户补充| F
+    H -->|用户拒绝| R[rejected]
+    G -->|是| I[planned: 生成结构化计划]
+    I --> J[awaiting_confirm: plan_review]
+    J -->|用户确认且计划版本匹配| K[executing: OfficeCLI / 确定性工具]
+    J -->|用户拒绝| R
+    J -->|用户补充 / 修改| F
+    K -->|执行失败| L[failed]
+    K -->|执行成功| M[verifying: Verifier 重新读取并校验]
+    M -->|通过| N[done: 持久化产物与校验结果]
+    M -->|不通过| L
+    N --> O[同一 task_id 的 SSE、右侧栏与聊天交付]
+```
+
+Flow invariants:
+
+- Router only chooses `chat` or `document`; it never creates a temporary task
+  panel that is unrelated to a persisted Task.
+- A document-looking request with insufficient information still creates one
+  Task, but its first blocking state is `ambiguity_resolution`, not execution.
+- `TaskStatus.DONE` is reachable only after a successful deterministic
+  execution result and a passing `Verifier` result. Tool success alone is not
+  completion.
+- A confirmation, rejection, revision, retry, or SSE event always carries the
+  same persisted `task_id` and the relevant plan/version identifier. The system
+  must never select "the latest pending task" as a substitute.
+- Chat may use read-only tools freely. A proposed file write upgrades the turn
+  into the same document Task lifecycle before the tool is invoked.
+- `OfficeTaskRunner` is an execution adapter only; it cannot own confirmation,
+  terminal status, or a parallel `DocumentJob` lifecycle.
+- Every verifier adapter normalizes its result to
+  `{passed, checks, error?}`. Format-specific fields such as `issues` are
+  converted before reaching the Orchestrator.
+- Task state, plan, confirmation record, action results, output paths and
+  verification result must survive process restart. In-memory maps may cache
+  them, but cannot be the source of truth.
+
+### Research-backed PPT quality gates
+
+PPT research is a bounded transformation, not a direct copy of search snippets:
+
+`web_search -> canonical URL/content de-duplication -> evidence records -> SlideSpec ->`
+`OfficeCLI render -> structural/layout/text verification`
+
+- Retrieval filtering removes duplicate canonical URLs and exact duplicate content before sources
+  reach the evidence pool. The evidence pool also rejects near-identical snippets so a fallback
+  cannot manufacture page count by rotating one fact across multiple slides.
+- The pre-confirmation PPT plan rejects slides whose rendered body and key message are duplicates.
+  When independent evidence cannot support the requested page count, the flow asks for more
+  sources rather than creating a repetitive deck.
+- The renderer applies per-layout text budgets. Source footers use compact source IDs; the full
+  source record remains in task data. This prevents long titles and citations from overflowing
+  fixed text boxes.
+- The post-render verifier is authoritative: it validates OpenXML, checks OfficeCLI layout
+  findings, and inspects the PPT `text` view page by page. PPT `outline` is not a body-content
+  model and must not be used to infer that a page is empty.
+- A layout finding remains blocking, but the user-facing error must include its slide number and
+  OfficeCLI reason (for example, text overflow), not a generic failure only.
+
 `awaiting_confirm` subtypes:
 
 - `plan_review` — 首次执行前审阅 plan，确认后 → `executing`
@@ -148,6 +222,29 @@ Current alignment:
 
 - `packages/agent_core/orchestrator.py`
 - `packages/agent_core/state_machine.py`
+
+Chat integration rule:
+
+- `ConversationAgent` owns session text, SSE translation, and read-only conversational turns.
+- When a chat turn has already prepared a document write, it registers one planned action with
+  `Orchestrator`; the orchestrator owns the confirmation, state transition, audit trail,
+  execution outcome, and verification decision.
+- `OfficeTaskRunner` is the Office execution adapter for that action. It may emit Office-specific
+  progress and invoke deterministic tools, but it must not create a competing document lifecycle.
+
+### Content Context Role
+
+Document follow-ups first resolve a persistent `active_content_id`, rather than
+extracting a new topic from every sentence. This is a narrow, controlled role
+inside the same document workflow — it is not an autonomous second agent.
+
+- The runtime supplies only same-session content candidates and validates the selected ID.
+- `ContentContextResolver` may use the configured LLM for ambiguous references. Explicit requests
+  to create a new document or change topic may unbind; an uncertain result asks the user instead.
+- A request such as “少一半表格，整理成 Word” binds the current draft, plans a revision and export,
+  then enters the normal `awaiting_confirm` gate.
+- The revision is stored in the planned action, not written into the source draft. A verified output
+  becomes the new active content only after `Verifier` passes.
 
 ### 4.3 Analyzer / Router
 
@@ -168,6 +265,19 @@ Typical outputs:
 - risk level
 
 This should remain mostly read-only.
+
+Current document routing uses a hybrid intent module: deterministic rules lock
+the requested output format, write policy, and obvious task category; an LLM
+may refine a constrained `DocumentIntent` only after receiving a capability
+catalog. Runtime validation merges the result and rejects unsupported
+capabilities rather than letting the model promise them.
+
+After intent resolution, `SemanticDocumentPlanner` is the single seam for
+LLM-first research planning. It accepts only topic, output format, and the
+validated intent, then returns bounded retrieval queries and section evidence
+requirements—not prose or factual claims. Retrieval, source cleaning, and the
+format-specific quality gates remain deterministic and must pass before the
+confirmation gate exposes a file write.
 
 ### 4.4 Planner
 
@@ -225,6 +335,9 @@ Responsibilities:
 - Validate structural correctness
 - Check whether expected content exists
 - Detect partial failures and malformed outputs
+- For research-backed deliverables, reject irrelevant sources, scraped-page noise,
+  unlabelled metrics, and content that does not satisfy the requested document type
+  before any file is written
 
 Examples:
 

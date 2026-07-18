@@ -10,7 +10,9 @@ from contextvars import ContextVar, Token
 from datetime import date
 from functools import wraps
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
+
+import requests
 
 from apps.api.app.services.document_store import get_document_store
 from config import settings
@@ -151,6 +153,7 @@ _PRESENTATION_LAYOUTS = (
     "three_forces",
     "comparison",
     "timeline",
+    "chart",
     "kpi",
     "matrix",
     "system",
@@ -324,6 +327,29 @@ save_content_schema = {
 }
 
 
+export_revised_content_as_docx_schema = {
+    "type": "function",
+    "function": {
+        "name": "export_revised_content_as_docx",
+        "description": "将已确认的草稿修订版本导出为新的 Word 文件，不覆盖原草稿。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "source_content_id": {"type": "string", "description": "来源草稿 ID"},
+                "content": {"type": "string", "description": "已确认的完整修订正文"},
+                "title": {"type": "string", "description": "Word 标题"},
+                "filename": {"type": "string", "description": "输出文件名，不含扩展名"},
+                "charts": {
+                    "type": "array",
+                    "description": "已审核的数据图表规格；只允许来自修订计划的数值。",
+                },
+            },
+            "required": ["source_content_id", "content", "title"],
+        },
+    },
+}
+
+
 list_document_templates_schema = {
     "type": "function",
     "function": {
@@ -409,6 +435,13 @@ create_presentation_from_outline_schema = {
                                 "type": "array",
                                 "description": "KPI 项；每项可含 value、label、detail。",
                                 "items": {"type": "object"},
+                            },
+                            "chart": {
+                                "type": "object",
+                                "description": (
+                                    "仅当已有可比数值时使用。包含 title、series_name、categories"
+                                    "（字符串数组）和 values（数字数组）。"
+                                ),
                             },
                             "comparison": {
                                 "type": "object",
@@ -568,6 +601,97 @@ def save_content(
         "file_path": updated.file_path,
         "message": f"内容已保存为 {fmt} 文件",
     }
+
+
+def export_revised_content_as_docx(
+    source_content_id: str,
+    content: str,
+    title: str,
+    filename: str | None = None,
+    charts: list[dict] | None = None,
+) -> dict:
+    """Write a confirmed revision as a new artifact, preserving the source draft."""
+    source = _get_session_content(source_content_id)
+    if source is None:
+        return {"error": f"内容不存在: {source_content_id}"}
+    revised_content = str(content or "").strip()
+    if not revised_content:
+        return {"error": "修订后的正文为空，已停止导出"}
+
+    output_dir = settings.output_dir
+    output_dir.mkdir(parents=True, exist_ok=True)
+    safe_title = str(title or source.title).strip() or source.title
+    output_path = _next_available_path(output_dir, _safe_filename(filename or safe_title), "docx")
+    try:
+        _write_docx(output_path, safe_title, revised_content)
+        chart_count = _append_docx_charts(output_path, list(charts or []))
+    except Exception as exc:
+        return {"error": f"Word 导出失败: {exc}"}
+    if not output_path.is_file() or output_path.stat().st_size == 0:
+        return {"error": "Word 导出后文件为空"}
+
+    document = Document(
+        session_id=_require_session_id(),
+        title=safe_title,
+        content=revised_content,
+        content_type="revised_document",
+        output_format="docx",
+        is_saved=True,
+        file_path=str(output_path),
+    )
+    get_document_store().create(document)
+    return {
+        "content_id": document.id,
+        "source_content_id": source.id,
+        "title": document.title,
+        "format": "docx",
+        "file_path": document.file_path,
+        "chart_count": chart_count,
+        "message": "已将确认后的修订版本导出为 Word",
+    }
+
+
+def _append_docx_charts(output_path: Path, charts: list[dict]) -> int:
+    """Embed only planner-provided, source-grounded chart data into a Word artifact."""
+    if not charts:
+        return 0
+    text_view = view_docx(str(output_path), "text")
+    elements = (text_view.get("data") or {}).get("elements") or []
+    paths_by_text = {
+        str(element.get("text") or "").strip(): str(element.get("path") or "")
+        for element in elements
+        if isinstance(element, dict)
+    }
+    inserted = 0
+    for chart in charts:
+        heading_path = paths_by_text.get(str(chart.get("after_heading") or "").strip())
+        categories = chart.get("categories") or []
+        values = chart.get("values") or []
+        if not heading_path or len(categories) != len(values) or len(categories) < 2:
+            raise ValueError(f"图表缺少可定位章节或有效数据：{chart.get('title') or '未命名图表'}")
+        add_docx(
+            str(output_path),
+            heading_path,
+            "chart",
+            {
+                "chartType": "column",
+                "title": str(chart.get("title") or "数据对比"),
+                "categories": ",".join(str(item) for item in categories),
+                "data": (
+                    f"{str(chart.get('series_name') or '数值')}:"
+                    + ",".join(str(item) for item in values)
+                ),
+                "dataLabels": "value",
+                "width": "15cm",
+                "height": "8cm",
+                "colors": "2E74B5",
+            },
+        )
+        inserted += 1
+    save_result = save_docx(str(output_path))
+    if not save_result.get("success", False):
+        raise ValueError(save_result.get("error") or "图表未能保存")
+    return inserted
 
 
 def list_document_templates() -> dict:
@@ -740,8 +864,13 @@ def create_presentation_from_outline(
         return {"error": "PPT 中仍有未替换的模板占位符。", "file_path": file_path}
     if not validation.get("success", False):
         return {"error": "PPT 文件结构校验失败。", "file_path": file_path}
-    if _presentation_has_blocking_issues(issues_view):
-        return {"error": "PPT 版式校验发现需要修复的问题。", "file_path": file_path}
+    layout_issues = _presentation_layout_issues(issues_view)
+    if layout_issues:
+        return {
+            "error": f"PPT 版式校验发现需要修复的问题：{'；'.join(layout_issues)}",
+            "file_path": file_path,
+            "layout_issues": layout_issues,
+        }
 
     content_id = None
     session_id = _CURRENT_SESSION_ID.get()
@@ -773,14 +902,17 @@ def _normalize_presentation_slide(slide: dict) -> dict[str, object]:
         "title": _sanitize_presentation_text(slide.get("title", "")) or "未命名页面",
         "body": body or "请补充该页内容。",
         "key_message": _sanitize_presentation_text(slide.get("key_message", ""))
-        or "聚焦可量化价值，并以试点验证关键假设。",
+        or _presentation_compact_text(body, 48)
+        or "请结合资料范围解读本页内容。",
         "layout": _sanitize_presentation_text(slide.get("layout", "")).lower(),
         "items": _normalize_presentation_items(slide.get("items")),
         "metrics": _normalize_presentation_metrics(slide.get("metrics")),
+        "chart": _normalize_presentation_chart(slide.get("chart")),
         "steps": _normalize_presentation_items(slide.get("steps")),
         "comparison": _normalize_presentation_comparison(slide.get("comparison")),
         "image_path": _sanitize_presentation_text(slide.get("image_path", "")),
         "speaker_notes": _sanitize_presentation_text(slide.get("speaker_notes", "")),
+        "source": _sanitize_presentation_text(slide.get("source", "")),
     }
 
 
@@ -828,6 +960,27 @@ def _normalize_presentation_metrics(value: object) -> list[dict[str, str]]:
             if value_text or detail:
                 metrics.append({"label": value_text or detail, "detail": detail or "关键指标"})
     return metrics[:6]
+
+
+def _normalize_presentation_chart(value: object) -> dict[str, object]:
+    raw = value if isinstance(value, dict) else {}
+    categories = raw.get("categories")
+    values = raw.get("values")
+    if (
+        not isinstance(categories, list)
+        or not isinstance(values, list)
+        or not 2 <= len(categories) <= 8
+        or len(categories) != len(values)
+        or not all(isinstance(item, str) and item.strip() for item in categories)
+        or not all(isinstance(item, (int, float)) for item in values)
+    ):
+        return {}
+    return {
+        "title": _sanitize_presentation_text(raw.get("title") or "数据对比"),
+        "series_name": _sanitize_presentation_text(raw.get("series_name") or "数值"),
+        "categories": [item.strip() for item in categories],
+        "values": values,
+    }
 
 
 def _normalize_presentation_comparison(value: object) -> dict[str, str]:
@@ -1037,6 +1190,8 @@ def _select_presentation_layout(slide: dict[str, object], index: int, total: int
             return requested
     if slide.get("metrics"):
         return "kpi"
+    if slide.get("chart"):
+        return "chart"
     comparison = slide.get("comparison") or {}
     if isinstance(comparison, dict) and (comparison.get("left") or comparison.get("right")):
         return "comparison"
@@ -1076,7 +1231,14 @@ def _build_presentation_slide_commands(
             "props": {"layout": "blank", "background": background},
         },
         _ppt_shape(
-            str(slide["title"]), "1.5cm", "1.2cm", "29cm", "2cm", size="38", bold=True, color=ink
+            str(slide["title"]),
+            "1.5cm",
+            "0.85cm",
+            "29cm",
+            "3cm",
+            size="38",
+            bold=True,
+            color=ink,
         ),
         _ppt_shape(
             f"{page_number:02d}",
@@ -1116,7 +1278,7 @@ def _build_presentation_slide_commands(
     elif layout == "statement":
         commands += [
             _ppt_shape(
-                str(slide["key_message"]),
+                _presentation_compact_text(str(slide["key_message"]), 58),
                 "1.5cm",
                 "5cm",
                 "22cm",
@@ -1156,7 +1318,7 @@ def _build_presentation_slide_commands(
             ]
         commands.append(
             _ppt_shape(
-                str(slide["key_message"]),
+                _presentation_compact_text(str(slide["key_message"]), 36),
                 "1.5cm",
                 "14.5cm",
                 "31cm",
@@ -1199,17 +1361,17 @@ def _build_presentation_slide_commands(
                 right, "18cm", "6cm", "13.8cm", "7.8cm", size="25", color=t["ink"], bold=True
             ),
             _ppt_shape(
-                str(slide["key_message"]),
+                _presentation_compact_text(str(slide["key_message"]), 64),
                 "1.5cm",
                 "15.2cm",
                 "30cm",
-                "1cm",
+                "1.6cm",
                 size="18",
                 color=t["subtle"],
             ),
         ]
     elif layout == "timeline":
-        points = _presentation_slot_items(slide, "steps", 4, max_chars=42, pad=False)
+        points = _presentation_slot_items(slide, "steps", 4, max_chars=30, pad=False)
         timeline_step = 24.0 / max(len(points) - 1, 1)
         commands.append(_ppt_rect("2.2cm", "9cm", "29cm", "0.12cm", t["accent"]))
         for index, point in enumerate(points):
@@ -1240,11 +1402,11 @@ def _build_presentation_slide_commands(
             ]
         commands.append(
             _ppt_shape(
-                str(slide["key_message"]),
+                _presentation_compact_text(str(slide["key_message"]), 90),
                 "1.5cm",
                 "14.5cm",
                 "31cm",
-                "1.2cm",
+                "1.8cm",
                 size="19",
                 color=t["subtle"],
             )
@@ -1253,11 +1415,11 @@ def _build_presentation_slide_commands(
         metrics = _presentation_slot_items(slide, "metrics", 3)
         commands += [
             _ppt_shape(
-                str(slide["key_message"]),
+                _presentation_compact_text(str(slide["key_message"]), 72),
                 "1.5cm",
                 "4.6cm",
                 "29cm",
-                "1.5cm",
+                "2cm",
                 size="22",
                 color=t["subtle"],
             )
@@ -1288,6 +1450,47 @@ def _build_presentation_slide_commands(
                     align="center",
                 ),
             ]
+    elif layout == "chart":
+        chart = slide.get("chart") if isinstance(slide.get("chart"), dict) else {}
+        commands += [
+            {
+                "command": "add",
+                "parent": "/slide[last()]",
+                "type": "chart",
+                "props": {
+                    "chartType": "column",
+                    "title": str(chart.get("title") or "数据对比"),
+                    "series1.name": str(chart.get("series_name") or "数值"),
+                    "series1.values": ",".join(str(item) for item in chart.get("values") or []),
+                    "series1.color": t["accent"],
+                    "categories": ",".join(str(item) for item in chart.get("categories") or []),
+                    "x": "1.5cm",
+                    "y": "4.5cm",
+                    "width": "20cm",
+                    "height": "10.5cm",
+                },
+            },
+            _ppt_rect("22.5cm", "4.5cm", "9.7cm", "10.5cm", t["card_bg"]),
+            _ppt_shape(
+                _presentation_compact_text(str(slide["key_message"]), 42),
+                "23.1cm",
+                "5.2cm",
+                "8.5cm",
+                "2.5cm",
+                size="22",
+                color=t["ink"],
+                bold=True,
+            ),
+            _ppt_shape(
+                _presentation_compact_text(str(slide["body"]), 150),
+                "23.1cm",
+                "8.2cm",
+                "8.4cm",
+                "5.5cm",
+                size="17",
+                color=t["subtle"],
+            ),
+        ]
     elif layout == "matrix":
         points = _presentation_slot_items(slide, "items", 4, max_chars=50)
         for index, point in enumerate(points):
@@ -1318,7 +1521,7 @@ def _build_presentation_slide_commands(
             ]
         commands.append(
             _ppt_shape(
-                str(slide["key_message"]),
+                _presentation_compact_text(str(slide["key_message"]), 48),
                 "1.5cm",
                 "16cm",
                 "31cm",
@@ -1328,7 +1531,7 @@ def _build_presentation_slide_commands(
             )
         )
     elif layout == "system":
-        points = _presentation_slot_items(slide, "items", 3, max_chars=58)
+        points = _presentation_slot_items(slide, "items", 3, max_chars=38)
         for index, point in enumerate(points):
             y = 4.8 + index * 3.2
             commands += [
@@ -1377,7 +1580,7 @@ def _build_presentation_slide_commands(
                 bold=True,
             ),
             _ppt_shape(
-                _presentation_compact_text(str(slide["body"]), 180),
+                _presentation_compact_text(str(slide["body"]), 100),
                 "1.5cm",
                 "12.4cm",
                 "20cm",
@@ -1411,6 +1614,19 @@ def _build_presentation_slide_commands(
             ),
         ]
     commands.append(_ppt_notes(_presentation_speaker_notes(slide)))
+    source = _presentation_source_footer(str(slide.get("source") or ""))
+    if source:
+        commands.append(
+            _ppt_shape(
+                source,
+                "1.5cm",
+                "17.55cm",
+                "28cm",
+                "0.65cm",
+                size="9",
+                color=t["subtle"],
+            )
+        )
     return commands
 
 
@@ -1460,8 +1676,8 @@ def _presentation_compact_text(text: str, max_chars: int | None) -> str:
         default=-1,
     )
     if boundary >= boundary_start:
-        return normalized[: boundary + 1]
-    return f"{normalized[:max_chars].rstrip()}…"
+        return normalized[: boundary + 1][:max_chars]
+    return f"{normalized[: max_chars - 1].rstrip()}…"
 
 
 def _presentation_metric_detail(slide: dict[str, object], index: int) -> str:
@@ -1499,18 +1715,44 @@ def _presentation_content_summary(slides: list[dict[str, object]]) -> str:
     )[:4000]
 
 
-def _presentation_has_blocking_issues(result: dict) -> bool:
+def _presentation_source_footer(source: str) -> str:
+    """Keep the visible footer to one line; the full attribution remains in task data."""
+    ids = list(dict.fromkeys(re.findall(r"S\d+", source)))
+    if ids:
+        return f"来源：{'、'.join(ids[:4])}"
+    return _presentation_compact_text(source, 24)
+
+
+def _presentation_layout_issues(result: dict) -> list[str]:
+    """Normalize OfficeCLI findings into compact, actionable user-facing details."""
     if not result.get("success", True):
-        return True
+        return [str(result.get("error") or "OfficeCLI 未能完成版式检查")]
     data = result.get("data")
     if isinstance(data, list):
-        return bool(data)
-    if isinstance(data, dict):
-        issues = data.get("issues") or data.get("findings") or data.get("results")
-        return isinstance(issues, list) and bool(issues)
-    if isinstance(data, str):
-        return bool(re.search(r"\[(?:O|C|S)\d+\]", data))
-    return False
+        issues = data
+    elif isinstance(data, dict):
+        issues = data.get("issues") or data.get("findings") or data.get("results") or []
+    elif isinstance(data, str):
+        return [data] if re.search(r"\[(?:O|C|S)\d+\]", data) else []
+    else:
+        return []
+
+    details: list[str] = []
+    for issue in issues:
+        if isinstance(issue, dict):
+            identifier = str(issue.get("id") or "版式问题")
+            path = str(issue.get("path") or "")
+            message = str(issue.get("message") or issue.get("detail") or "")
+            slide = re.search(r"/slide\[(\d+)\]", path)
+            prefix = f"第 {slide.group(1)} 页" if slide else identifier
+            details.append(f"{prefix}：{message or identifier}")
+        elif issue:
+            details.append(str(issue))
+    return details
+
+
+def _presentation_has_blocking_issues(result: dict) -> bool:
+    return bool(_presentation_layout_issues(result))
 
 
 def _ppt_shape(
@@ -1665,7 +1907,6 @@ def _write_docx(output_path: Path, title: str, content: str) -> None:
     meta.paragraph_format.space_after = Pt(16)
     meta_run = meta.add_run(f"结构化报告  ·  生成日期：{date.today().isoformat()}")
     _set_run_font(meta_run, size=9.5, color="667085")
-    _add_paragraph_bottom_border(meta, "D7E3F1")
 
     lines = [line.rstrip() for line in content.splitlines()]
     headings = [
@@ -1676,7 +1917,7 @@ def _write_docx(output_path: Path, title: str, content: str) -> None:
     if headings:
         nav_heading = document.add_paragraph("文档导航", style="Heading 2")
         nav_heading.paragraph_format.space_before = Pt(0)
-        for heading in headings[:8]:
+        for heading in headings:
             nav = document.add_paragraph(style="List Bullet")
             nav.paragraph_format.space_after = Pt(2)
             nav.add_run(heading)
@@ -1806,21 +2047,6 @@ def _append_page_field(paragraph) -> None:
     paragraph._p.append(field)
     run = paragraph.add_run(" 页")
     _set_run_font(run, size=8.5, color="667085")
-
-
-def _add_paragraph_bottom_border(paragraph, color: str) -> None:
-    from docx.oxml import OxmlElement
-    from docx.oxml.ns import qn
-
-    p_pr = paragraph._p.get_or_add_pPr()
-    borders = OxmlElement("w:pBdr")
-    border = OxmlElement("w:bottom")
-    border.set(qn("w:val"), "single")
-    border.set(qn("w:sz"), "8")
-    border.set(qn("w:space"), "8")
-    border.set(qn("w:color"), color)
-    borders.append(border)
-    p_pr.append(borders)
 
 
 def _add_markdown_table(document, lines: list[str]) -> None:
@@ -1975,36 +2201,40 @@ def web_search(query: str, max_results: int = 5) -> dict:
 
     try:
         from tavily import TavilyClient
+    except Exception as exc:
+        return {"error": f"搜索客户端不可用: {exc}"}
 
-        client = TavilyClient(api_key=api_key)
-        response = client.search(
-            query=query,
-            max_results=max_results,
-            search_depth="advanced",
-            include_answer=False,
-            include_raw_content=False,
-        )
-
-        raw_results = []
-        for r in response.get("results", []):
-            raw_results.append(
-                {
-                    "title": r.get("title", ""),
-                    "url": r.get("url", ""),
-                    "snippet": r.get("content", ""),
-                    "raw_content": r.get("raw_content", ""),
-                    "score": r.get("score", 0),
-                }
+    session = requests.Session()
+    # The desktop environment may retain a stale local proxy.  Research must
+    # not silently fail just because that proxy process is gone.
+    session.trust_env = False
+    client = TavilyClient(api_key=api_key, session=session)
+    last_error: Exception | None = None
+    for _attempt in range(2):
+        try:
+            response = client.search(
+                query=query,
+                max_results=max_results,
+                search_depth="advanced",
+                include_answer=False,
+                include_raw_content=False,
             )
-        results = _filter_search_results(query, raw_results, limit=max_results)
-
-        return {
-            "query": query,
-            "results": results,
-            "count": len(results),
-        }
-    except Exception as e:
-        return {"error": f"搜索失败: {e}"}
+            raw_results = []
+            for result in response.get("results", []):
+                raw_results.append(
+                    {
+                        "title": result.get("title", ""),
+                        "url": result.get("url", ""),
+                        "snippet": result.get("content", ""),
+                        "raw_content": result.get("raw_content", ""),
+                        "score": result.get("score", 0),
+                    }
+                )
+            results = _filter_search_results(query, raw_results, limit=max_results)
+            return {"query": query, "results": results, "count": len(results)}
+        except Exception as exc:
+            last_error = exc
+    return {"error": f"搜索失败（已重试 2 次）: {last_error}"}
 
 
 def _filter_search_results(query: str, results: list[dict], limit: int = 5) -> list[dict]:
@@ -2012,6 +2242,8 @@ def _filter_search_results(query: str, results: list[dict], limit: int = 5) -> l
     blocked_domains = {"facebook.com", "instagram.com", "x.com", "twitter.com", "tiktok.com"}
     noise_patterns = ("skip to content", "登录社区", "零基础必看", "人浏览", "欢迎在文末")
     filtered: list[dict] = []
+    seen_urls: set[str] = set()
+    seen_content: set[str] = set()
     for result in results:
         url = str(result.get("url") or "")
         host = urlparse(url).netloc.lower().removeprefix("www.")
@@ -2022,16 +2254,32 @@ def _filter_search_results(query: str, results: list[dict], limit: int = 5) -> l
         is_noisy = any(pattern.lower() in text for pattern in noise_patterns)
         if not url or host in blocked_domains or is_noisy:
             continue
+        snippet = str(result.get("content") or result.get("snippet") or "")
+        canonical_url = _canonical_search_url(url)
+        content_key = re.sub(r"[^\w\u4e00-\u9fff]+", "", f"{title} {snippet}".lower())[:240]
+        if canonical_url in seen_urls or (content_key and content_key in seen_content):
+            continue
+        seen_urls.add(canonical_url)
+        if content_key:
+            seen_content.add(content_key)
         filtered.append(
             {
                 "title": title,
                 "url": url,
-                "snippet": str(result.get("content") or result.get("snippet") or ""),
+                "snippet": snippet,
             }
         )
         if len(filtered) >= limit:
             break
     return filtered
+
+
+def _canonical_search_url(url: str) -> str:
+    """Remove fragments and tracking parameters before duplicate comparison."""
+    parsed = urlparse(url.strip())
+    return urlunparse(
+        (parsed.scheme.lower(), parsed.netloc.lower(), parsed.path.rstrip("/"), "", "", "")
+    )
 
 
 BUILTIN_TOOLS = [
@@ -2040,6 +2288,7 @@ BUILTIN_TOOLS = [
     write_content_schema,
     edit_content_schema,
     save_content_schema,
+    export_revised_content_as_docx_schema,
     list_document_templates_schema,
     render_document_template_schema,
     create_presentation_from_outline_schema,
@@ -2053,6 +2302,7 @@ BUILTIN_TOOL_FUNCS = {
     "write_content": write_content,
     "edit_content": edit_content,
     "save_content": save_content,
+    "export_revised_content_as_docx": export_revised_content_as_docx,
     "list_document_templates": list_document_templates,
     "render_document_template": render_document_template,
     "create_presentation_from_outline": create_presentation_from_outline,

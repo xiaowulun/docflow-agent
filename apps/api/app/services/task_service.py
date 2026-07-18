@@ -6,6 +6,7 @@ Task Service - 任务业务逻辑
 """
 
 from packages.agent_core.orchestrator import Orchestrator
+from packages.agent_core.task_runtime import get_task_runtime_registry
 from packages.schemas.task import Task, TaskStatus
 
 
@@ -13,7 +14,73 @@ class TaskService:
     """任务服务"""
 
     def __init__(self):
-        self._orchestrators: dict[str, Orchestrator] = {}
+        self._runtime = get_task_runtime_registry()
+
+    def _resolve_or_restore(self, task_id: str, task_snapshot: dict | None = None) -> Orchestrator:
+        orchestrator = self._runtime.resolve(task_id, task_snapshot)
+        if not orchestrator:
+            raise ValueError(f"Task {task_id} not found")
+        return orchestrator
+
+    @staticmethod
+    def _input_sources(task: Task | None) -> list[dict] | None:
+        if not task or not task.file_paths:
+            return None
+        return [
+            {
+                "kind": "file",
+                "label": "上传文档",
+                "detail": file_path,
+            }
+            for file_path in task.file_paths
+        ]
+
+    def _build_task_response(
+        self,
+        orchestrator: Orchestrator,
+        task_id: str,
+        *,
+        task: Task | None = None,
+        plan_display: str | None = None,
+        message: str | None = None,
+        result: dict | None = None,
+        confirmation_request: dict | None = None,
+        needs_confirmation: bool | None = None,
+    ) -> dict:
+        current_task = task or orchestrator.get_task(task_id)
+        response = {
+            "task_id": task_id,
+            "status": current_task.status.value if current_task else TaskStatus.FAILED.value,
+            "task_type": current_task.task_type.value if current_task else None,
+            "runtime_mode": current_task.runtime_mode.value if current_task else None,
+            "execution_path": current_task.execution_path.value if current_task else None,
+            "artifact_kind": "document",
+            "input_sources": self._input_sources(current_task),
+            "plan_display": (
+                plan_display
+                if plan_display is not None
+                else orchestrator.get_plan_display(task_id)
+            ),
+            "error": current_task.error_message if current_task else None,
+            "task_snapshot": (
+                orchestrator.snapshot_task(task_id)
+                if current_task is not None
+                else None
+            ),
+        }
+        if message is not None:
+            response["message"] = message
+        if result is not None:
+            response["result"] = result
+        if confirmation_request is not None:
+            response["confirmation_request"] = confirmation_request
+        elif current_task and current_task.confirmation_request is not None:
+            response["confirmation_request"] = current_task.confirmation_request.model_dump()
+        else:
+            response["confirmation_request"] = None
+        if needs_confirmation is not None:
+            response["needs_confirmation"] = needs_confirmation
+        return response
 
     def create_and_plan(self, file_path: str, user_input: str) -> dict:
         """创建任务并生成计划"""
@@ -22,60 +89,37 @@ class TaskService:
         plan = orchestrator.analyze_and_plan(task.task_id)
         planned_task = orchestrator.get_task(task.task_id) or task
 
-        self._orchestrators[task.task_id] = orchestrator
-
-        return {
-            "task_id": task.task_id,
-            "status": planned_task.status.value,
-            "task_type": planned_task.task_type.value,
-            "runtime_mode": planned_task.runtime_mode.value,
-            "execution_path": planned_task.execution_path.value,
-            "artifact_kind": "document",
-            "input_sources": [
-                {
-                    "kind": "file",
-                    "label": "上传文档",
-                    "detail": file_path,
-                }
-            ],
-            "plan_display": orchestrator.get_plan_display(task.task_id),
-            "needs_confirmation": plan.needs_confirmation(),
-            "confirmation_request": (
-                planned_task.confirmation_request.model_dump()
-                if planned_task.confirmation_request
-                else None
-            ),
-        }
+        self._runtime.register(task.task_id, orchestrator)
+        return self._build_task_response(
+            orchestrator,
+            task.task_id,
+            task=planned_task,
+            needs_confirmation=plan.needs_confirmation(),
+        )
 
     def confirm_and_execute(
         self,
         task_id: str,
         confirmed: bool,
         user_input: str | None = None,
+        task_snapshot: dict | None = None,
     ) -> dict:
         """确认并执行任务"""
-        orchestrator = self._orchestrators.get(task_id)
-        if not orchestrator:
-            raise ValueError(f"Task {task_id} not found")
+        orchestrator = self._resolve_or_restore(task_id, task_snapshot)
 
         if not confirmed:
             confirmation_request = orchestrator.reject_confirmation(task_id)
             task = orchestrator.get_task(task_id)
-            return {
-                "task_id": task_id,
-                "status": task.status.value if task else TaskStatus.REJECTED.value,
-                "task_type": task.task_type.value if task else None,
-                "runtime_mode": task.runtime_mode.value if task else None,
-                "execution_path": task.execution_path.value if task else None,
-                "artifact_kind": "document",
-                "plan_display": orchestrator.get_plan_display(task_id),
-                "error": task.error_message if task else None,
-                "confirmation_request": (
+            return self._build_task_response(
+                orchestrator,
+                task_id,
+                task=task,
+                confirmation_request=(
                     confirmation_request.model_dump()
                     if confirmation_request
                     else None
                 ),
-            }
+            )
 
         confirmed_request = orchestrator.confirm(task_id)
         task = orchestrator.get_task(task_id)
@@ -90,66 +134,36 @@ class TaskService:
             resumed_task = orchestrator.get_task(task_id)
             if resumed_task is None:
                 raise ValueError(f"Task {task_id} not found")
-            return {
-                "task_id": task_id,
-                "status": resumed_task.status.value,
-                "task_type": resumed_task.task_type.value,
-                "runtime_mode": resumed_task.runtime_mode.value,
-                "execution_path": resumed_task.execution_path.value,
-                "artifact_kind": "document",
-                "message": "Ambiguity resolved, task replanned.",
-                "plan_display": orchestrator.get_plan_display(task_id),
-                "error": resumed_task.error_message,
-                "needs_confirmation": plan.needs_confirmation(),
-                "confirmation_request": (
-                    resumed_task.confirmation_request.model_dump()
-                    if resumed_task.confirmation_request
-                    else None
-                ),
-            }
+            return self._build_task_response(
+                orchestrator,
+                task_id,
+                task=resumed_task,
+                message="Ambiguity resolved, task replanned.",
+                needs_confirmation=plan.needs_confirmation(),
+            )
 
         if task.status != TaskStatus.EXECUTING:
-            return {
-                "task_id": task_id,
-                "status": task.status.value,
-                "task_type": task.task_type.value,
-                "runtime_mode": task.runtime_mode.value,
-                "execution_path": task.execution_path.value,
-                "artifact_kind": "document",
-                "plan_display": orchestrator.get_plan_display(task_id),
-                "error": task.error_message,
-                "confirmation_request": (
-                    task.confirmation_request.model_dump()
-                    if task.confirmation_request
-                    else None
-                ),
-            }
+            return self._build_task_response(orchestrator, task_id, task=task)
 
         result = orchestrator.execute(task_id)
         finished_task = orchestrator.get_task(task_id)
-
-        return {
-            "task_id": task_id,
-            "status": "done" if result["success"] else "failed",
-            "task_type": finished_task.task_type.value if finished_task else None,
-            "runtime_mode": finished_task.runtime_mode.value if finished_task else None,
-            "execution_path": finished_task.execution_path.value if finished_task else None,
-            "artifact_kind": "document",
-            "plan_display": orchestrator.get_plan_display(task_id),
-            "error": finished_task.error_message if finished_task else None,
-            "result": result,
-        }
+        return self._build_task_response(
+            orchestrator,
+            task_id,
+            task=finished_task,
+            result=result,
+        )
 
     def get_task(self, task_id: str) -> Task | None:
         """获取任务"""
-        orchestrator = self._orchestrators.get(task_id)
+        orchestrator = self._runtime.get(task_id)
         if not orchestrator:
             return None
         return orchestrator.get_task(task_id)
 
     def get_audit_log(self, task_id: str):
         """获取任务审计日志"""
-        orchestrator = self._orchestrators.get(task_id)
+        orchestrator = self._runtime.get(task_id)
         if not orchestrator:
             return None
         return orchestrator.get_audit_log(task_id)

@@ -14,125 +14,14 @@ from __future__ import annotations
 import json
 from collections.abc import Generator
 from pathlib import Path
-from time import perf_counter
 from typing import Any
 
 from packages.schemas.conversation import Message, Session, SessionStatus
-from packages.schemas.document_job import (
-    DocumentArtifact,
-    DocumentFormat,
-    DocumentJob,
-    DocumentJobStatus,
-    DocumentPlan,
-)
 
 
 class OfficeTaskRunner:
     def __init__(self, owner: Any):
         self._owner = owner
-
-    @staticmethod
-    def _document_format(doc_kind: str) -> DocumentFormat:
-        return DocumentFormat.PPTX if doc_kind == "ppt" else DocumentFormat.DOCX
-
-    @staticmethod
-    def _compose_tool_name(doc_kind: str) -> str:
-        return (
-            "create_presentation_from_outline"
-            if doc_kind == "ppt"
-            else "render_document_template"
-        )
-
-    def _document_job_from_payload(
-        self,
-        payload: dict,
-        *,
-        session_id: str | None = None,
-    ) -> DocumentJob:
-        serialized = payload.get("document_job")
-        if isinstance(serialized, dict):
-            return DocumentJob.model_validate(serialized)
-
-        # Backward compatibility for pending messages created before DocumentJob.
-        doc_kind = str(payload.get("doc_kind") or "docx")
-        topic = str(payload.get("topic") or "未命名文档")
-        return DocumentJob(
-            job_id=f"office_{doc_kind}_{topic}",
-            session_id=session_id,
-            user_input=str(payload.get("user_input") or ""),
-            topic=topic,
-            output_format=self._document_format(doc_kind),
-            focus=str(payload.get("focus") or "overview"),
-            status=DocumentJobStatus.AWAITING_CONFIRMATION,
-            plan=DocumentPlan(
-                summary=str(payload.get("plan_display") or ""),
-                compose_tool=self._compose_tool_name(doc_kind),
-                compose_payload=dict(payload.get("compose_payload") or {}),
-                evidence_summary=dict(payload.get("research_summary") or {}),
-            ),
-        )
-
-    def build_office_task_event(
-        self,
-        doc_kind: str,
-        topic: str,
-        focus: str,
-        file_path: str,
-        stage_timings_ms: dict[str, int],
-        *,
-        plan_display: str = "",
-        user_input: str = "",
-        research_summary: dict | None = None,
-        job_id: str | None = None,
-    ) -> dict:
-        noun = "PPT" if doc_kind == "ppt" else "Word 报告"
-        compose_label = "生成演示文稿" if doc_kind == "ppt" else "生成文档成品"
-        focus_label = "研究型" if focus == "research" else "资料增强型"
-        checks = [
-            {
-                "name": "资料检索",
-                "passed": True,
-                "detail": f"已完成公开资料收集，用时 {self._owner._format_stage_duration(stage_timings_ms.get('retrieval', 0))}。",
-            },
-            {
-                "name": "结构整理",
-                "passed": True,
-                "detail": f"已完成内容结构化整理，用时 {self._owner._format_stage_duration(stage_timings_ms.get('synthesis', 0))}。",
-            },
-            {
-                "name": noun,
-                "passed": True,
-                "detail": f"已输出文件 {file_path}，生成阶段用时 {self._owner._format_stage_duration(stage_timings_ms.get('compose', 0))}。",
-            },
-        ]
-        return {
-            "task_id": job_id or f"office_{doc_kind}_{topic}",
-            "status": "done",
-            "task_type": f"{focus_label}{noun}",
-            "message": f"已完成主题确认、外部资料检索、结构整理与 {noun} 成品生成。",
-            "plan_display": plan_display,
-            "steps": [
-                {"label": "确认主题与范围", "status": "done"},
-                {"label": "检索外部资料", "status": "done"},
-                {"label": "结构化整理", "status": "done"},
-                {"label": compose_label, "status": "done"},
-                {"label": "落盘与结果校验", "status": "done"},
-            ],
-            "result": {
-                "success": True,
-                "verification": {
-                    "passed": True,
-                    "checks": checks,
-                },
-            },
-            **self._owner._build_office_task_context(
-                user_input=user_input,
-                doc_kind=doc_kind,
-                topic=topic,
-                file_path=file_path,
-                research_summary=research_summary,
-            ),
-        }
 
     def build_inflight_office_task_event(
         self,
@@ -173,6 +62,13 @@ class OfficeTaskRunner:
                 {"label": "结构化整理", "status": "done"},
                 {"label": compose_label, "status": "active"},
                 {"label": "落盘与结果校验", "status": "pending"},
+            ],
+            "done": [
+                {"label": "确认主题与范围", "status": "done"},
+                {"label": "检索外部资料", "status": "done"},
+                {"label": "结构化整理", "status": "done"},
+                {"label": compose_label, "status": "done"},
+                {"label": "落盘与结果校验", "status": "done"},
             ],
             "failed": [
                 {"label": "确认主题与范围", "status": "done"},
@@ -285,31 +181,18 @@ class OfficeTaskRunner:
         stage_timings_ms: dict[str, int],
         research_summary: dict,
         response_started_at: float,
+        orchestrator_task_id: str | None = None,
+        task_snapshot: dict | None = None,
+        confirmation_request: dict | None = None,
     ) -> Message:
+        if not orchestrator_task_id or not task_snapshot:
+            raise ValueError("Office pending message requires orchestrator task state")
+        if not confirmation_request:
+            raise ValueError("Office pending message requires confirmation request")
         noun = "PPT" if doc_kind == "ppt" else "Word 报告"
         focus_label = "研究型" if focus == "research" else "资料增强型"
-        document_job = DocumentJob(
-            user_input=user_input,
-            topic=topic,
-            output_format=self._document_format(doc_kind),
-            focus=focus,
-            plan=DocumentPlan(
-                summary=plan_display,
-                compose_tool=self._compose_tool_name(doc_kind),
-                compose_payload=compose_payload,
-                evidence_summary=research_summary,
-            ),
-        )
-        document_job.transition(DocumentJobStatus.AWAITING_CONFIRMATION)
-        confirmation_request = self._owner._build_office_confirmation_request(
-            doc_kind,
-            topic,
-            focus,
-            compose_payload,
-            plan_display,
-        )
         task_event = {
-            "task_id": document_job.job_id,
+            "task_id": orchestrator_task_id,
             "status": "awaiting_confirm",
             "task_type": f"{focus_label}{noun}",
             "message": f"已完成资料检索和结构规划，等待你确认后生成 {noun} 文件。",
@@ -318,7 +201,10 @@ class OfficeTaskRunner:
                 {"label": "确认主题与范围", "status": "done"},
                 {"label": "检索外部资料", "status": "done"},
                 {"label": "结构化整理", "status": "done"},
-                {"label": f"生成{'演示文稿' if doc_kind == 'ppt' else '文档成品'}", "status": "pending"},
+                {
+                    "label": f"生成{'演示文稿' if doc_kind == 'ppt' else '文档成品'}",
+                    "status": "pending",
+                },
                 {"label": "落盘与结果校验", "status": "pending"},
             ],
             "confirmation_request": confirmation_request,
@@ -335,11 +221,11 @@ class OfficeTaskRunner:
             content=f"我已经整理好《{topic}》的{noun}计划。你确认后，我再正式创建文件并写入内容。",
             metadata={
                 "response_ms": self._owner._elapsed_ms(response_started_at),
-                "processing_mode": f"evidence_{doc_kind}",
-                "content_focus": focus,
                 "stage_timings_ms": stage_timings_ms,
                 "task_event": task_event,
                 "office_task_payload": {
+                    "orchestrator_task_id": orchestrator_task_id,
+                    "task_snapshot": task_snapshot,
                     "doc_kind": doc_kind,
                     "topic": topic,
                     "focus": focus,
@@ -348,9 +234,7 @@ class OfficeTaskRunner:
                     "plan_display": plan_display,
                     "stage_timings_ms": stage_timings_ms,
                     "research_summary": research_summary,
-                    "document_job": document_job.model_dump(mode="json"),
                 },
-                "document_job": document_job.model_dump(mode="json"),
             },
         )
 
@@ -359,101 +243,201 @@ class OfficeTaskRunner:
         session: Session,
         pending_message: Message,
         response_started_at: float,
+        *,
+        orchestrator: Any | None = None,
     ) -> Message:
         payload = pending_message.metadata.get("office_task_payload") or {}
+        if not payload.get("orchestrator_task_id") or orchestrator is None:
+            return self._orchestrator_unavailable_message(pending_message, response_started_at)
+        return self._complete_orchestrated_office_task(
+            session,
+            pending_message,
+            response_started_at,
+            orchestrator,
+        )
+
+    def _complete_orchestrated_office_task(
+        self,
+        session: Session,
+        pending_message: Message,
+        response_started_at: float,
+        orchestrator: Any,
+    ) -> Message:
+        """Delegate lifecycle decisions to Orchestrator; keep Office I/O local."""
+        payload = pending_message.metadata.get("office_task_payload") or {}
+        task_id = str(payload["orchestrator_task_id"])
         doc_kind = str(payload.get("doc_kind") or "docx")
         topic = str(payload.get("topic") or "").strip()
         focus = str(payload.get("focus") or "overview")
         user_input = str(payload.get("user_input") or "")
         compose_payload = dict(payload.get("compose_payload") or {})
         plan_display = str(payload.get("plan_display") or "")
-        stage_timings_ms = dict(payload.get("stage_timings_ms") or {})
         research_summary = dict(payload.get("research_summary") or {})
-        document_job = self._document_job_from_payload(payload, session_id=session.id)
-        document_job.transition(DocumentJobStatus.GENERATING)
-        compose_tool_name = document_job.plan.compose_tool
-        compose_started_at = perf_counter()
-        compose_results = self._owner._execute_logged_tool_batch(
-            session,
-            f"我根据已确认的计划开始生成{'PPT' if doc_kind == 'ppt' else 'Word 报告'}。",
-            [(compose_tool_name, compose_payload)],
+
+        orchestrator.confirm(task_id)
+
+        def execute_action(action) -> dict:
+            results = self._owner._execute_logged_tool_batch(
+                session,
+                f"我根据已确认的计划开始生成{'PPT' if doc_kind == 'ppt' else 'Word 报告'}。",
+                [(action.tool_name, action.params)],
+            )
+            return results[0] if results else {"error": "未生成结果"}
+
+        def verify_action(_action, output: dict) -> dict:
+            file_path = str(output.get("file_path") or "")
+            if not file_path:
+                return {
+                    "passed": False,
+                    "checks": [
+                        {"name": "output_file", "passed": False, "detail": "未返回文件路径"}
+                    ],
+                }
+            verification = self._owner._verify_document(file_path, doc_kind, compose_payload)
+            return self._normalize_verification_result(verification)
+
+        result = orchestrator.execute_document(
+            task_id,
+            execute_action=execute_action,
+            verify_action=verify_action,
         )
-        compose_ms = self._owner._elapsed_ms(compose_started_at)
-        tool_result = compose_results[0] if compose_results else {"error": "未生成结果"}
-        file_path = str(tool_result.get("file_path") or compose_payload.get("file_path") or "")
-
-        if "error" in tool_result:
-            task_event = self.build_inflight_office_task_event(
-                doc_kind,
-                topic,
-                focus,
-                "failed",
-                f"{'PPT' if doc_kind == 'ppt' else 'Word 报告'}生成失败，请查看错误信息。",
-                plan_display=plan_display,
-                error=str(tool_result["error"]),
-                user_input=user_input,
-                compose_payload=compose_payload,
-                research_summary=research_summary,
-                job_id=document_job.job_id,
-            )
-            document_job.transition(DocumentJobStatus.FAILED, error=str(tool_result["error"]))
-            return Message(
-                role="assistant",
-                content=f"{'PPT' if doc_kind == 'ppt' else 'Word 报告'}生成失败：{tool_result['error']}",
-                metadata={
-                    "response_ms": self._owner._elapsed_ms(response_started_at),
-                    "processing_mode": f"evidence_{doc_kind}",
-                    "content_focus": focus,
-                    "task_event": task_event,
-                    "document_job": document_job.model_dump(mode="json"),
-                },
-            )
-
-        total_stage_timings = {**stage_timings_ms, "compose": compose_ms}
-        task_event = self.build_office_task_event(
+        task = orchestrator.get_task(task_id)
+        output = (result.get("execution_results") or [{}])[0].get("output") or {}
+        file_path = str(output.get("file_path") or "")
+        output_files = self.build_output_file_ref(output, file_path)
+        task_event = self.build_inflight_office_task_event(
             doc_kind,
             topic,
             focus,
-            file_path,
-            total_stage_timings,
+            "done" if result.get("success") else "failed",
+            "文档已生成并通过校验。" if result.get("success") else "文档生成或校验失败。",
             plan_display=plan_display,
+            error=(task.error_message if task else result.get("error")),
             user_input=user_input,
+            compose_payload=compose_payload,
             research_summary=research_summary,
-            job_id=document_job.job_id,
+            job_id=task_id,
         )
-        output_files = self.build_output_file_ref(tool_result, file_path)
+        task_event["result"] = result
+        task_event["task_snapshot"] = orchestrator.snapshot_task(task_id)
         if output_files:
             task_event["result"]["output_files"] = output_files
-            for output_file in output_files:
-                document_job.add_artifact(
-                    DocumentArtifact(
-                        title=str(output_file["title"]),
-                        file_path=str(output_file["file_path"]),
-                        output_format=document_job.output_format,
-                        content_id=output_file.get("content_id"),
-                    )
-                )
-        document_job.transition(DocumentJobStatus.VALIDATING)
-        document_job.transition(DocumentJobStatus.COMPLETED)
 
-        focus_label = "研究型" if focus == "research" else "资料增强型"
-        if doc_kind == "ppt":
-            slide_count = tool_result.get("total_slides") or 0
-            reply = f"已为你生成《{topic}》{focus_label} PPT，共 {slide_count} 页，文件是 {file_path}。"
+        # The source draft remains intact until verification passes. Only then
+        # may the new artifact become the session's current content binding.
+        if result.get("success") and output.get("content_id"):
+            session.active_content_id = str(output["content_id"])
+            session.active_content_title = str(output.get("title") or topic)
+
+        noun = "PPT" if doc_kind == "ppt" else "Word 报告"
+        if result.get("success"):
+            reply = f"已为你生成《{topic}》{noun}，文件是 {file_path}。"
         else:
-            reply = f"已为你生成《{topic}》{focus_label} Word 报告，文件是 {file_path}。"
-
+            error = (task.error_message if task else result.get("error")) or "请查看校验结果"
+            reply = f"{noun}生成失败：{error}"
         return Message(
             role="assistant",
             content=reply,
             metadata={
                 "response_ms": self._owner._elapsed_ms(response_started_at),
-                "processing_mode": f"evidence_{doc_kind}",
-                "content_focus": focus,
-                "stage_timings_ms": total_stage_timings,
                 "task_event": task_event,
-                "document_job": document_job.model_dump(mode="json"),
                 **({"output_files": output_files} if output_files else {}),
+            },
+        )
+
+    @staticmethod
+    def _normalize_verification_result(verification: dict | object) -> dict:
+        if not isinstance(verification, dict):
+            return {"passed": False, "checks": [], "error": "无效的文档校验结果"}
+
+        checks = list(verification.get("checks") or [])
+        issues = [str(issue) for issue in (verification.get("issues") or []) if str(issue).strip()]
+        if not checks and issues:
+            checks = [
+                {
+                    "name": "document_quality",
+                    "passed": False,
+                    "detail": issue,
+                }
+                for issue in issues
+            ]
+        passed = bool(verification.get("passed"))
+        if checks:
+            passed = passed and all(bool(check.get("passed")) for check in checks)
+        error = verification.get("error")
+        if not passed and not error:
+            failed_details = [
+                str(check.get("detail") or "") for check in checks if not check.get("passed")
+            ]
+            error = "; ".join(detail for detail in failed_details if detail) or "; ".join(issues)
+
+        normalized = {
+            "passed": passed,
+            "checks": checks,
+        }
+        if error:
+            normalized["error"] = str(error)
+        for key in ("actual_pages",):
+            if key in verification:
+                normalized[key] = verification[key]
+        return normalized
+
+    def _reject_orchestrated_office_task(
+        self,
+        pending_message: Message,
+        response_started_at: float,
+        orchestrator: Any,
+    ) -> Message:
+        payload = pending_message.metadata.get("office_task_payload") or {}
+        task_id = str(payload["orchestrator_task_id"])
+        doc_kind = str(payload.get("doc_kind") or "docx")
+        topic = str(payload.get("topic") or "").strip()
+        focus = str(payload.get("focus") or "overview")
+        noun = "PPT" if doc_kind == "ppt" else "Word 报告"
+        orchestrator.reject_confirmation(task_id)
+        task_event = self.build_inflight_office_task_event(
+            doc_kind,
+            topic,
+            focus,
+            "failed",
+            f"已按你的要求停止生成 {noun} 文件。",
+            plan_display=str(payload.get("plan_display") or ""),
+            user_input=str(payload.get("user_input") or ""),
+            compose_payload=dict(payload.get("compose_payload") or {}),
+            research_summary=dict(payload.get("research_summary") or {}),
+            job_id=task_id,
+        )
+        task_event["status"] = "rejected"
+        task_event["task_snapshot"] = orchestrator.snapshot_task(task_id)
+        return Message(
+            role="assistant",
+            content=f"已停止《{topic}》的{noun}生成，不会创建文件。",
+            metadata={
+                "response_ms": self._owner._elapsed_ms(response_started_at),
+                "task_event": task_event,
+            },
+        )
+
+    def _orchestrator_unavailable_message(
+        self,
+        pending_message: Message,
+        response_started_at: float,
+    ) -> Message:
+        """Fail closed when a persisted chat task cannot recover its runtime."""
+        payload = pending_message.metadata.get("office_task_payload") or {}
+        task_id = str(payload.get("orchestrator_task_id") or "office_task")
+        return Message(
+            role="assistant",
+            content="该文档任务的运行状态已不可恢复。为避免绕过确认与校验，请重新发起生成请求。",
+            metadata={
+                "response_ms": self._owner._elapsed_ms(response_started_at),
+                "task_event": {
+                    "task_id": task_id,
+                    "status": "failed",
+                    "task_type": "Office 任务",
+                    "message": "任务运行状态不可恢复，未执行文件写入。",
+                    "error": "Task runtime unavailable",
+                },
             },
         )
 
@@ -461,49 +445,16 @@ class OfficeTaskRunner:
         self,
         pending_message: Message,
         response_started_at: float,
+        *,
+        orchestrator: Any | None = None,
     ) -> Message:
         payload = pending_message.metadata.get("office_task_payload") or {}
-        doc_kind = str(payload.get("doc_kind") or "docx")
-        topic = str(payload.get("topic") or "").strip()
-        focus = str(payload.get("focus") or "overview")
-        user_input = str(payload.get("user_input") or "")
-        compose_payload = dict(payload.get("compose_payload") or {})
-        plan_display = str(payload.get("plan_display") or "")
-        research_summary = dict(payload.get("research_summary") or {})
-        noun = "PPT" if doc_kind == "ppt" else "Word 报告"
-        focus_label = "研究型" if focus == "research" else "资料增强型"
-        document_job = self._document_job_from_payload(payload)
-        document_job.transition(DocumentJobStatus.CANCELLED)
-        task_event = {
-            "task_id": document_job.job_id,
-            "status": "rejected",
-            "task_type": f"{focus_label}{noun}",
-            "message": f"已按你的要求停止生成 {noun} 文件。",
-            "plan_display": plan_display,
-            "steps": [
-                {"label": "确认主题与范围", "status": "done"},
-                {"label": "检索外部资料", "status": "done"},
-                {"label": "结构化整理", "status": "done"},
-                {"label": "任务已停止", "status": "failed"},
-            ],
-            **self._owner._build_office_task_context(
-                user_input=user_input,
-                doc_kind=doc_kind,
-                topic=topic,
-                compose_payload=compose_payload,
-                research_summary=research_summary,
-            ),
-        }
-        return Message(
-            role="assistant",
-            content=f"已停止《{topic}》的{noun}生成，不会创建文件。",
-            metadata={
-                "response_ms": self._owner._elapsed_ms(response_started_at),
-                "processing_mode": f"evidence_{doc_kind}",
-                "content_focus": focus,
-                "task_event": task_event,
-                "document_job": document_job.model_dump(mode="json"),
-            },
+        if not payload.get("orchestrator_task_id") or orchestrator is None:
+            return self._orchestrator_unavailable_message(pending_message, response_started_at)
+        return self._reject_orchestrated_office_task(
+            pending_message,
+            response_started_at,
+            orchestrator,
         )
 
     def resume_pending_office_clarification(
@@ -514,14 +465,41 @@ class OfficeTaskRunner:
         response_started_at: float,
     ) -> Message:
         payload = dict(pending_message.metadata.get("office_clarification_payload") or {})
+        task_id = str(payload.get("orchestrator_task_id") or "")
+        orchestrator = self._owner._resolve_document_orchestrator(
+            task_id,
+            payload.get("task_snapshot"),
+        )
+        if not task_id or orchestrator is None:
+            return Message(
+                role="assistant",
+                content="该文档任务的运行状态已不可恢复。请重新发起生成请求。",
+                metadata={
+                    "response_ms": self._owner._elapsed_ms(response_started_at),
+                    "task_event": {
+                        "task_id": task_id,
+                        "status": "failed",
+                        "runtime_mode": "document",
+                        "message": "任务运行状态不可恢复，未执行文件写入。",
+                        "error": "Task runtime unavailable",
+                    },
+                },
+            )
         doc_kind = str(payload.get("doc_kind") or "ppt")
+        topic = str(payload.get("topic") or "").strip()
         original_user_input = str(payload.get("original_user_input") or "").strip()
+        topic = self._topic_for_clarification_resume(doc_kind, topic, original_user_input)
         merged_input = (
             f"{original_user_input}\n补充修改要求：{user_input}".strip()
             if original_user_input
             else user_input
         )
-        next_payload = self._owner._prepare_office_task_payload(session, merged_input, doc_kind)
+        next_payload = self._owner._prepare_office_task_payload(
+            session,
+            merged_input,
+            doc_kind,
+            topic_override=topic or None,
+        )
         if next_payload is None:
             return Message(
                 role="assistant",
@@ -542,6 +520,8 @@ class OfficeTaskRunner:
                 clarification_message=clarification_message,
                 original_user_input=merged_input,
                 response_started_at=response_started_at,
+                orchestrator=orchestrator,
+                task_id=task_id,
             )
         if next_payload.get("error"):
             return Message(
@@ -549,11 +529,9 @@ class OfficeTaskRunner:
                 content=str(next_payload["error"]),
                 metadata={
                     "response_ms": self._owner._elapsed_ms(response_started_at),
-                    "processing_mode": f"evidence_{doc_kind}",
-                    "content_focus": focus,
                 },
             )
-        return self.create_office_pending_message(
+        return self._owner._create_office_pending_message(
             doc_kind=doc_kind,
             topic=topic,
             focus=focus,
@@ -563,6 +541,8 @@ class OfficeTaskRunner:
             stage_timings_ms=dict(next_payload.get("stage_timings_ms") or {}),
             research_summary=dict(next_payload.get("research_summary") or {}),
             response_started_at=response_started_at,
+            orchestrator=orchestrator,
+            task_id=task_id,
         )
 
     def stream_resume_pending_office_clarification(
@@ -573,22 +553,56 @@ class OfficeTaskRunner:
         response_started_at: float,
     ) -> Generator[str, None, None]:
         payload = dict(pending_message.metadata.get("office_clarification_payload") or {})
+        task_id = str(payload.get("orchestrator_task_id") or "")
+        orchestrator = self._owner._resolve_document_orchestrator(
+            task_id,
+            payload.get("task_snapshot"),
+        )
         doc_kind = str(payload.get("doc_kind") or "ppt")
         focus = str(payload.get("focus") or "overview")
         topic = str(payload.get("topic") or "").strip()
         original_user_input = str(payload.get("original_user_input") or "").strip()
+        topic = self._topic_for_clarification_resume(doc_kind, topic, original_user_input)
         merged_input = (
             f"{original_user_input}\n补充修改要求：{user_input}".strip()
             if original_user_input
             else user_input
         )
-        yield f"\0TASK_EVENT:{json.dumps(self.build_inflight_office_task_event(doc_kind, topic, focus, 'analyzing', '正在根据你的补充重新确认范围并生成计划...', user_input=merged_input), ensure_ascii=False)}\0"
+        if not task_id or orchestrator is None:
+            failed = Message(
+                role="assistant",
+                content="该文档任务的运行状态已不可恢复。请重新发起生成请求。",
+                metadata={
+                    "response_ms": self._owner._elapsed_ms(response_started_at),
+                    "task_event": {
+                        "task_id": task_id,
+                        "status": "failed",
+                        "runtime_mode": "document",
+                        "message": "任务运行状态不可恢复，未执行文件写入。",
+                        "error": "Task runtime unavailable",
+                    },
+                },
+            )
+            session.messages.append(failed)
+            session.status = SessionStatus.ERROR
+            session.touch()
+            yield f"\0TASK_EVENT:{json.dumps(failed.metadata['task_event'], ensure_ascii=False)}\0"
+            yield failed.content
+            yield "\0DONE\0"
+            return
         payload_start_index = len(session.messages)
-        next_payload = self._owner._prepare_office_task_payload(session, merged_input, doc_kind)
+        next_payload = self._owner._prepare_office_task_payload(
+            session,
+            merged_input,
+            doc_kind,
+            topic_override=topic or None,
+        )
         yield from self._owner._yield_logged_tool_events(session, payload_start_index)
 
         if next_payload is None:
-            fallback = "我还没拿到足够信息来继续生成。请直接说要改哪些页面、补什么数据或换什么重点。"
+            fallback = (
+                "我还没拿到足够信息来继续生成。请直接说要改哪些页面、补什么数据或换什么重点。"
+            )
             session.messages.append(
                 Message(
                     role="assistant",
@@ -613,35 +627,50 @@ class OfficeTaskRunner:
                 clarification_message=clarification_message,
                 original_user_input=merged_input,
                 response_started_at=response_started_at,
+                orchestrator=orchestrator,
+                task_id=task_id,
             )
             session.messages.append(clarification_reply)
             session.status = SessionStatus.AWAITING_CONFIRMATION
             session.touch()
-            yield f"\0TASK_EVENT:{json.dumps(clarification_reply.metadata['task_event'], ensure_ascii=False)}\0"
+            clarification_event = clarification_reply.metadata["task_event"]
+            yield f"\0TASK_EVENT:{json.dumps(clarification_event, ensure_ascii=False)}\0"
             yield clarification_message
             yield "\0DONE\0"
             return
 
         if next_payload.get("error"):
             error_text = str(next_payload["error"])
+            orchestrator.fail_task(task_id, error_text)
+            failed_event = self.build_inflight_office_task_event(
+                doc_kind,
+                topic,
+                focus,
+                "failed",
+                error_text,
+                error=error_text,
+                user_input=merged_input,
+                job_id=task_id,
+            )
+            failed_event["task_snapshot"] = orchestrator.snapshot_task(task_id)
             session.messages.append(
                 Message(
                     role="assistant",
                     content=error_text,
                     metadata={
                         "response_ms": self._owner._elapsed_ms(response_started_at),
-                        "processing_mode": f"evidence_{doc_kind}",
-                        "content_focus": focus,
+                        "task_event": failed_event,
                     },
                 )
             )
             session.status = SessionStatus.ERROR
             session.touch()
+            yield f"\0TASK_EVENT:{json.dumps(failed_event, ensure_ascii=False)}\0"
             yield error_text
             yield "\0DONE\0"
             return
 
-        pending_reply = self.create_office_pending_message(
+        pending_reply = self._owner._create_office_pending_message(
             doc_kind=doc_kind,
             topic=topic,
             focus=focus,
@@ -651,28 +680,60 @@ class OfficeTaskRunner:
             stage_timings_ms=dict(next_payload.get("stage_timings_ms") or {}),
             research_summary=dict(next_payload.get("research_summary") or {}),
             response_started_at=response_started_at,
+            orchestrator=orchestrator,
+            task_id=task_id,
         )
         session.messages.append(pending_reply)
         session.status = SessionStatus.AWAITING_CONFIRMATION
         session.touch()
-        yield f"\0TASK_EVENT:{json.dumps(pending_reply.metadata['task_event'], ensure_ascii=False)}\0"
+        pending_event = pending_reply.metadata["task_event"]
+        yield f"\0TASK_EVENT:{json.dumps(pending_event, ensure_ascii=False)}\0"
         yield pending_reply.content
         yield "\0DONE\0"
+
+    def _topic_for_clarification_resume(
+        self,
+        doc_kind: str,
+        stored_topic: str,
+        original_user_input: str,
+    ) -> str:
+        """Recover the initial topic when legacy clarification state contains edit prose."""
+        extractor_name = (
+            "_extract_direct_ppt_topic" if doc_kind == "ppt" else "_extract_direct_docx_topic"
+        )
+        extractor = getattr(self._owner, extractor_name, None)
+        extracted = extractor(original_user_input) if callable(extractor) else None
+        return str(extracted or stored_topic).strip()
 
     def stream_complete_pending_office_task(
         self,
         session: Session,
         pending_message: Message,
         response_started_at: float,
+        *,
+        orchestrator: Any | None = None,
     ) -> Generator[str, None, None]:
         payload = pending_message.metadata.get("office_task_payload") or {}
+        if not payload.get("orchestrator_task_id") or orchestrator is None:
+            final_message = self._orchestrator_unavailable_message(
+                pending_message,
+                response_started_at,
+            )
+            session.messages.append(final_message)
+            session.status = SessionStatus.ERROR
+            session.touch()
+            task_event = final_message.metadata["task_event"]
+            yield f"\0TASK_EVENT:{json.dumps(task_event, ensure_ascii=False)}\0"
+            yield final_message.content
+            yield "\0DONE\0"
+            return
         doc_kind = str(payload.get("doc_kind") or "docx")
         topic = str(payload.get("topic") or "").strip()
         focus = str(payload.get("focus") or "overview")
         user_input = str(payload.get("user_input") or "")
         compose_payload = dict(payload.get("compose_payload") or {})
         research_summary = dict(payload.get("research_summary") or {})
-        document_job = self._document_job_from_payload(payload, session_id=session.id)
+        task_id = str(payload.get("orchestrator_task_id") or "") or "office_task"
         executing_event = self.build_progress_event(
             doc_kind,
             topic,
@@ -681,7 +742,7 @@ class OfficeTaskRunner:
             user_input=user_input,
             compose_payload=compose_payload,
             research_summary=research_summary,
-            job_id=document_job.job_id,
+            job_id=task_id,
         )
         yield f"\0TASK_EVENT:{json.dumps(executing_event, ensure_ascii=False)}\0"
         compose_message_start = len(session.messages)
@@ -689,6 +750,7 @@ class OfficeTaskRunner:
             session,
             pending_message,
             response_started_at,
+            orchestrator=orchestrator,
         )
         yield from self._owner._yield_logged_tool_events(session, compose_message_start)
         session.messages.append(final_message)
@@ -698,6 +760,7 @@ class OfficeTaskRunner:
             else SessionStatus.IDLE
         )
         session.touch()
-        yield f"\0TASK_EVENT:{json.dumps(final_message.metadata['task_event'], ensure_ascii=False)}\0"
+        final_event = final_message.metadata["task_event"]
+        yield f"\0TASK_EVENT:{json.dumps(final_event, ensure_ascii=False)}\0"
         yield final_message.content
         yield "\0DONE\0"

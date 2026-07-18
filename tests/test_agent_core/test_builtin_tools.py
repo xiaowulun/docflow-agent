@@ -1,3 +1,6 @@
+import sys
+from types import SimpleNamespace
+
 from packages.agent_core.tools import builtin
 
 
@@ -20,7 +23,10 @@ def test_filter_search_results_prefers_authoritative_sources():
         {
             "title": "Computer use for automating operations",
             "url": "https://www.anthropic.com/news/computer-use",
-            "content": "Claude can use computers by looking at a screen, moving a cursor, clicking and typing.",
+            "content": (
+                "Claude can use computers by looking at a screen, moving a cursor, "
+                "clicking and typing."
+            ),
             "raw_content": "Official announcement about computer use capabilities.",
             "score": 0.6,
         },
@@ -30,3 +36,42 @@ def test_filter_search_results_prefers_authoritative_sources():
 
     assert len(filtered) == 1
     assert filtered[0]["url"] == "https://www.anthropic.com/news/computer-use"
+
+
+def test_filter_search_results_deduplicates_tracking_urls_and_identical_content():
+    results = [
+        {
+            "title": "官方市场报告",
+            "url": "https://example.com/report?utm_source=search",
+            "snippet": "该报告包含市场规模、统计口径和风险边界，可作为研究素材。",
+        },
+        {
+            "title": "官方市场报告",
+            "url": "https://example.com/report#overview",
+            "snippet": "该报告包含市场规模、统计口径和风险边界，可作为研究素材。",
+        },
+    ]
+
+    filtered = builtin._filter_search_results("市场报告", results)
+
+    assert filtered == [results[0]]
+
+
+def test_web_search_ignores_broken_proxy_environment(monkeypatch):
+    captured = {}
+
+    class FakeTavilyClient:
+        def __init__(self, *, api_key, session):
+            captured["api_key"] = api_key
+            captured["session"] = session
+
+        def search(self, **_kwargs):
+            return {"results": []}
+
+    monkeypatch.setattr(builtin.settings, "tavily_api_key", "test-key")
+    monkeypatch.setitem(sys.modules, "tavily", SimpleNamespace(TavilyClient=FakeTavilyClient))
+
+    result = builtin.web_search("A股市场")
+
+    assert result["count"] == 0
+    assert captured["session"].trust_env is False

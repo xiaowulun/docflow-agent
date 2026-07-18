@@ -1,9 +1,12 @@
+from zipfile import ZipFile
+
 from docx import Document as WordDocument
 
 from config import _PROJECT_ROOT, Settings
 from packages.agent_core.tools import builtin
 from packages.schemas.conversation import Session, ToolCallInfo
 from packages.schemas.document import Document
+from packages.tooling.officecli.docx import validate_docx
 
 
 def test_save_content_can_create_a_word_document(tmp_path, monkeypatch):
@@ -65,6 +68,108 @@ def test_word_output_strips_markdown_markers_and_uses_create_files_directory(tmp
     assert "_重点_" not in text
     assert "`术语`" not in text
     assert "来源（https://example.com）" in text
+
+
+def test_confirmed_revision_exports_a_new_word_artifact_without_overwriting_source(
+    tmp_path,
+    monkeypatch,
+):
+    source = Document(
+        id="source-1",
+        session_id="session-1",
+        title="A股市场分析",
+        content="# 原始报告\n\n原始正文。",
+    )
+    created: list[Document] = []
+
+    class Store:
+        @staticmethod
+        def create(document: Document) -> Document:
+            created.append(document)
+            return document
+
+    monkeypatch.setattr(type(builtin.settings), "output_dir", property(lambda _self: tmp_path))
+    monkeypatch.setattr(builtin, "_get_session_content", lambda content_id: source)
+    monkeypatch.setattr(builtin, "get_document_store", lambda: Store())
+    token = builtin.set_current_session_id("session-1")
+    try:
+        result = builtin.export_revised_content_as_docx(
+            source_content_id="source-1",
+            title="A股市场分析",
+            content="# 修订报告\n\n修订后的正文。",
+        )
+    finally:
+        builtin.reset_current_session_id(token)
+
+    assert result["format"] == "docx"
+    assert (tmp_path / "A股市场分析.docx").exists()
+    assert source.content == "# 原始报告\n\n原始正文。"
+    assert created[0].content == "# 修订报告\n\n修订后的正文。"
+
+
+def test_confirmed_revision_embeds_a_source_grounded_word_chart(tmp_path, monkeypatch):
+    source = Document(
+        id="source-chart",
+        session_id="session-1",
+        title="市场报告",
+        content="# 指数表现\n\n原始正文。",
+    )
+
+    class Store:
+        @staticmethod
+        def create(document: Document) -> Document:
+            return document
+
+    monkeypatch.setattr(type(builtin.settings), "output_dir", property(lambda _self: tmp_path))
+    monkeypatch.setattr(builtin, "_get_session_content", lambda _content_id: source)
+    monkeypatch.setattr(builtin, "get_document_store", lambda: Store())
+    token = builtin.set_current_session_id("session-1")
+    try:
+        result = builtin.export_revised_content_as_docx(
+            source_content_id=source.id,
+            title=source.title,
+            content="# 指数表现\n\n三大指数年度涨幅对比。",
+            charts=[
+                {
+                    "title": "主要指数年度涨幅",
+                    "after_heading": "指数表现",
+                    "categories": ["上证", "深证", "创业板"],
+                    "series_name": "涨幅(%)",
+                    "values": [18.41, 29.87, 49.57],
+                }
+            ],
+        )
+    finally:
+        builtin.reset_current_session_id(token)
+
+    assert result["chart_count"] == 1
+    with ZipFile(result["file_path"]) as package:
+        assert any(name.startswith("word/charts/chart") for name in package.namelist())
+
+
+def test_word_export_passes_officecli_openxml_validation(tmp_path):
+    output_path = tmp_path / "validated.docx"
+
+    builtin._write_docx(output_path, "测试报告", "# 正文\n\n最小正文。")
+
+    assert validate_docx(str(output_path)).get("success") is True
+
+
+def test_word_navigation_lists_every_document_heading(tmp_path):
+    output_path = tmp_path / "navigation.docx"
+    headings = [f"第{i}章" for i in range(1, 11)]
+    content = "\n\n".join(f"# {heading}\n\n{heading}的详细正文。" for heading in headings)
+
+    builtin._write_docx(output_path, "十章节报告", content)
+
+    document = WordDocument(output_path)
+    nav_index = next(
+        index for index, paragraph in enumerate(document.paragraphs) if paragraph.text == "文档导航"
+    )
+    navigation = [
+        paragraph.text for paragraph in document.paragraphs[nav_index + 1 : nav_index + 11]
+    ]
+    assert navigation == headings
 
 
 def test_output_directory_is_project_create_files_directory():
@@ -409,6 +514,75 @@ def test_section_layout_reserves_four_lines_for_its_evidence_summary():
     )
 
 
+def test_presentation_layouts_compact_text_to_their_fixed_shape_capacity():
+    long_text = "A股市场流动性与政策变化需要持续跟踪，" * 12
+    slide = {
+        "title": "市场观察",
+        "body": long_text,
+        "key_message": long_text,
+        "items": [long_text, long_text, long_text],
+        "steps": [long_text, long_text, long_text],
+    }
+
+    statement = builtin._build_presentation_slide_commands(slide, "statement", 2)
+    three_forces = builtin._build_presentation_slide_commands(slide, "three_forces", 2)
+    timeline = builtin._build_presentation_slide_commands(slide, "timeline", 2)
+    matrix = builtin._build_presentation_slide_commands(slide, "matrix", 2)
+    system = builtin._build_presentation_slide_commands(slide, "system", 2)
+
+    assert any(
+        item["props"].get("size") == "39" and len(item["props"]["text"]) <= 72
+        for item in statement
+        if item.get("type") == "shape"
+    )
+    assert any(
+        item["props"].get("size") == "18" and len(item["props"]["text"]) <= 36
+        for item in three_forces
+        if item.get("type") == "shape"
+    )
+    assert all(
+        len(item["props"]["text"]) <= 30
+        for item in timeline
+        if item.get("type") == "shape" and item["props"].get("height") == "3cm"
+    )
+    assert any(
+        item["props"].get("height") == "0.8cm" and len(item["props"]["text"]) <= 48
+        for item in matrix
+        if item.get("type") == "shape"
+    )
+    assert all(
+        len(item["props"]["text"]) <= 38
+        for item in system
+        if item.get("type") == "shape" and item["props"].get("height") == "1.9cm"
+    )
+
+
+def test_presentation_uses_a_single_line_source_footer_and_exposes_layout_details():
+    slide = builtin._normalize_presentation_slide(
+        {
+            "title": "市场观察",
+            "body": "基于公开资料梳理市场结构与风险边界。",
+            "key_message": "以可核验资料约束判断。",
+            "source": "来源：S10《很长的来源名称》；S13《另一条很长的来源名称》",
+        }
+    )
+
+    commands = builtin._build_presentation_slide_commands(slide, "statement", 2)
+    source_shapes = [
+        item["props"]["text"]
+        for item in commands
+        if item.get("type") == "shape" and item["props"].get("size") == "9"
+    ]
+
+    assert source_shapes == ["来源：S10、S13"]
+    assert builtin._presentation_layout_issues(
+        {
+            "success": True,
+            "data": {"issues": [{"path": "/slide[3]/shape[1]", "message": "text overflow"}]},
+        }
+    ) == ["第 3 页：text overflow"]
+
+
 def test_create_presentation_rejects_an_unknown_theme():
     result = builtin.create_presentation_from_outline(
         title="测试",
@@ -436,13 +610,14 @@ def test_presentation_layouts_break_up_three_identical_requests():
     assert any(item["props"].get("text") == "01" for item in commands if item["type"] == "shape")
 
 
-def test_file_write_is_deferred_until_user_confirms(monkeypatch):
+def test_file_write_is_deferred_until_user_confirms(monkeypatch, tmp_path):
     from packages.agent_core import conversation
     from packages.agent_core.conversation import ConversationAgent
 
     agent = ConversationAgent.__new__(ConversationAgent)
     session = Session(title="测试", model="test-model")
     calls = []
+    output_path = tmp_path / "test.pptx"
 
     prompt = agent._request_file_write_confirmation(
         session,
@@ -458,16 +633,20 @@ def test_file_write_is_deferred_until_user_confirms(monkeypatch):
     assert "确认" in prompt
     assert calls == []
 
-    monkeypatch.setattr(
-        conversation,
-        "get_tool_func",
-        lambda _name: lambda **_kwargs: calls.append("written") or {"file_path": "/tmp/test.pptx"},
-    )
+    def write_file(**_kwargs):
+        calls.append("written")
+        output_path.write_text("generated", encoding="utf-8")
+        return {"file_path": str(output_path)}
+
+    monkeypatch.setattr(conversation, "get_tool_func", lambda _name: write_file)
     reply, results = agent._complete_pending_file_write(session, "确认", 0)
 
     assert calls == ["written"]
-    assert results[0][1]["file_path"] == "/tmp/test.pptx"
-    assert "/tmp/test.pptx" in reply
+    assert results[0][1]["file_path"] == str(output_path)
+    assert str(output_path) in reply
+    task_event = session.messages[-1].metadata["task_event"]
+    assert task_event["status"] == "done"
+    assert task_event["result"]["success"] is True
 
 
 def test_completed_chat_records_a_nonzero_response_duration():

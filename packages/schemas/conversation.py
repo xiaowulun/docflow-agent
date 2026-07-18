@@ -7,13 +7,13 @@
 """
 
 from datetime import datetime
-from enum import Enum
+from enum import StrEnum
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
 
-class SessionStatus(str, Enum):
+class SessionStatus(StrEnum):
     """会话状态"""
 
     IDLE = "idle"
@@ -60,6 +60,7 @@ class Message(BaseModel):
 
     role: str
     content: str = ""
+    reasoning_content: str | None = None
     tool_calls: list[ToolCallInfo] = Field(default_factory=list)
     tool_name: str | None = None
     tool_call_id: str | None = None
@@ -87,6 +88,10 @@ class Session(BaseModel):
     updated_at: datetime = Field(default_factory=datetime.now)
     context_summary: str = ""
     context_summary_up_to: int = 0
+    # 当前会话中用户正在处理的内容对象。它是后续“这份/整理成 Word”等
+    # 指代的唯一持久化锚点，而不是从最近一条消息猜测出来的临时状态。
+    active_content_id: str | None = None
+    active_content_title: str = ""
 
     def touch(self) -> None:
         """更新时间戳"""

@@ -79,7 +79,7 @@ const CONFIRM_KIND_META: Record<
   },
   ambiguity_resolution: {
     title: "歧义消解",
-    summary: "直接在下方输入框补充说明，再发送即可继续当前任务。",
+    summary: "请在聊天窗口底部的主输入框补充说明并发送；此提示卡片不能直接输入。",
     icon: AlertTriangle,
     tone: "border-amber-200 bg-amber-50/80 text-amber-700",
   },
@@ -298,15 +298,6 @@ function summarizeToolResult(name: string, result: any): string {
   });
 }
 
-function getProcessLabel(message?: ChatMessage | null): string {
-  const mode = message?.metadata?.processing_mode;
-  if (!mode) return "思考过程";
-  if (mode.startsWith("evidence_")) return "资料整理过程";
-  if (mode.startsWith("research_")) return "研究过程";
-  if (mode.startsWith("template_")) return "处理过程";
-  return "思考过程";
-}
-
 function isActiveTaskStage(task: TaskEvent, label: string): boolean {
   return !!task.steps?.some((step) => step.label === label && step.status === "active");
 }
@@ -355,6 +346,8 @@ export default function ChatWindow({
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const isComposingRef = useRef(false);
+  const sendAbortControllerRef = useRef<AbortController | null>(null);
 
   const activeAmbiguityTask = getActiveAmbiguityTask(session?.messages ?? []);
 
@@ -463,6 +456,8 @@ export default function ChatWindow({
     setStreamingTaskEvent(null);
     onTaskEventChange?.(sessionId, null);
     startThinkingTimer();
+    const controller = new AbortController();
+    sendAbortControllerRef.current = controller;
 
     const optimistic: ChatMessage = {
       role: "user",
@@ -479,7 +474,12 @@ export default function ChatWindow({
       const fallbackPrompt =
         pendingFiles.length > 0 ? "请查看我上传的文件" : text;
 
-      for await (const event of sendMessageStream(sessionId, text || fallbackPrompt, fileIds)) {
+      for await (const event of sendMessageStream(
+        sessionId,
+        text || fallbackPrompt,
+        fileIds,
+        controller.signal
+      )) {
         if (event.type === "text") {
           accumulated += event.content;
           setStreamingContent(accumulated);
@@ -507,6 +507,10 @@ export default function ChatWindow({
       }
     } catch (error: any) {
       stopThinkingTimer();
+      if (controller.signal.aborted || error?.name === "AbortError") {
+        setSession((prev) => (prev ? { ...prev, status: "idle" } : prev));
+        return;
+      }
       setSession((prev) => (prev ? { ...prev, status: "error" } : prev));
       alert(error.message || "发送失败");
       if (sessionId) {
@@ -514,6 +518,9 @@ export default function ChatWindow({
       }
       refresh();
     } finally {
+      if (sendAbortControllerRef.current === controller) {
+        sendAbortControllerRef.current = null;
+      }
       stopThinkingTimer();
       setSending(false);
       setStreamingContent("");
@@ -521,6 +528,10 @@ export default function ChatWindow({
       setStreamingToolResults([]);
       setStreamingTaskEvent(null);
     }
+  };
+
+  const handleCancelSend = () => {
+    sendAbortControllerRef.current?.abort();
   };
 
   const handleTaskDecision = async (taskId: string, confirmed: boolean) => {
@@ -580,7 +591,10 @@ export default function ChatWindow({
   };
 
   const handleKeyDown = (event: React.KeyboardEvent) => {
-    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+    const nativeEvent = event.nativeEvent as KeyboardEvent & { keyCode?: number };
+    const isComposing =
+      isComposingRef.current || nativeEvent.isComposing || nativeEvent.keyCode === 229;
+    if (event.key === "Enter" && !isComposing) {
       event.preventDefault();
       handleSend();
     }
@@ -774,6 +788,12 @@ export default function ChatWindow({
                 ref={textareaRef}
                 value={input}
                 onChange={(event) => setInput(event.target.value)}
+                onCompositionStart={() => {
+                  isComposingRef.current = true;
+                }}
+                onCompositionEnd={() => {
+                  isComposingRef.current = false;
+                }}
                 onKeyDown={handleKeyDown}
                 disabled={!sessionId || sending}
                 placeholder={
@@ -789,16 +809,24 @@ export default function ChatWindow({
                 className="max-h-[200px] flex-1 resize-none bg-transparent py-1.5 text-[16px] text-[#40352b] outline-none placeholder:text-[#b3a28d] disabled:cursor-not-allowed"
               />
               <button
-                onClick={handleSend}
-                disabled={!sessionId || sending || (!input.trim() && pendingFiles.length === 0)}
+                onClick={sending ? handleCancelSend : handleSend}
+                disabled={!sessionId || (!sending && !input.trim() && pendingFiles.length === 0)}
+                aria-label={sending ? "取消当前请求" : "发送消息"}
+                title={sending ? "取消当前请求" : "发送消息"}
                 className="flex h-11 w-11 flex-shrink-0 items-center justify-center rounded-full transition disabled:cursor-not-allowed disabled:opacity-30"
                 style={{
-                  background: (!sessionId || sending || (!input.trim() && pendingFiles.length === 0))
+                  background: !sessionId || (!sending && !input.trim() && pendingFiles.length === 0)
                     ? "#e5dccf"
-                    : "#c9551f",
+                    : sending
+                      ? "#9b4b35"
+                      : "#c9551f",
                 }}
               >
-                <ArrowUp size={18} strokeWidth={2.5} className="text-white" />
+                {sending ? (
+                  <X size={18} strokeWidth={2.5} className="text-white" />
+                ) : (
+                  <ArrowUp size={18} strokeWidth={2.5} className="text-white" />
+                )}
               </button>
             </div>
           </div>
@@ -844,7 +872,7 @@ function TurnView({
   const hasThinking = turn.thinking.length > 0;
   const taskEvent = turn.reply?.metadata?.task_event;
   const responseMs = turn.reply?.metadata?.response_ms;
-  const processLabel = getProcessLabel(turn.reply);
+  const processLabel = "思考过程";
   const toolCallCount = countThinkingToolCalls(turn.thinking);
 
   const handleCopy = () => {
@@ -1174,7 +1202,8 @@ function TaskAssistantBubble({
                   {task.confirmation_request?.message}
                 </p>
                 <p className="mt-2 text-[11px] opacity-80">{confirmMeta.summary}</p>
-                {Object.keys(task.confirmation_request?.details ?? {}).length > 0 && (
+                {task.confirmation_request?.kind !== "ambiguity_resolution" &&
+                  Object.keys(task.confirmation_request?.details ?? {}).length > 0 && (
                   <pre className="mt-3 whitespace-pre-wrap break-words rounded-xl bg-white/60 p-3 text-[11px] text-current">
                     {JSON.stringify(task.confirmation_request?.details ?? {}, null, 2)}
                   </pre>
@@ -1252,7 +1281,9 @@ function TaskResultPanel({
         {result.success ? (
           <>
             <CheckCircle2 size={14} className="text-[#cf5b2c]" />
-            <span className="text-[#cf5b2c]">执行与校验通过</span>
+            <span className="text-[#cf5b2c]">
+              {result.verification?.passed ? "执行与校验通过" : "文件已生成"}
+            </span>
           </>
         ) : (
           <>

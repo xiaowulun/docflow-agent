@@ -14,19 +14,29 @@ ConversationAgent - 对话型 Agent
 import json
 import re
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
+from datetime import date
+from pathlib import Path
 from time import perf_counter
+from urllib.parse import urlparse, urlunparse
 from uuid import uuid4
 
 from openai import OpenAI
 
-from config import settings
+from apps.api.app.services.document_store import get_document_store
+from config import llm_completion_options, settings
+from packages.agent_core.content_context_resolver import ContentContextResolver
 from packages.agent_core.office_request_resolver import OfficeRequestResolver
 from packages.agent_core.office_task_runner import OfficeTaskRunner
+from packages.agent_core.orchestrator import Orchestrator
+from packages.agent_core.task_runtime import get_task_runtime_registry
 from packages.agent_core.tools import BUILTIN_TOOLS, get_tool_func
 from packages.agent_core.tools.builtin import (
     reset_current_session_id,
     set_current_session_id,
 )
+from packages.agent_core.verifier import validate_slide_content
 from packages.schemas.conversation import (
     Message,
     Session,
@@ -34,15 +44,10 @@ from packages.schemas.conversation import (
     ToolCallInfo,
     ToolInfo,
 )
-from packages.schemas.document_job import (
-    DocumentArtifact,
-    DocumentFormat,
-    DocumentJob,
-    DocumentJobStatus,
-    DocumentPlan,
-)
+from packages.schemas.plan import Action, ActionType
 
 FILE_WRITE_TOOLS = {
+    "export_revised_content_as_docx",
     "save_content",
     "render_document_template",
     "create_presentation_from_outline",
@@ -84,6 +89,15 @@ APPROVE_WORDS = {
     "y",
 }
 REJECT_WORDS = {"拒绝", "取消", "停止", "不要", "reject", "no", "n"}
+_TUTORIAL_REQUEST_MARKERS = ("快速入门", "入门", "教程", "教学", "学习", "实操", "基础")
+_SCRAPED_NOISE_PATTERN = re.compile(
+    r"(?:\bimage\s*\d+\b|展开全部|收起(?:全文|图片)?|免费复制|"
+    r"%\d{3,}%|登录(?:社区)?|后您可以享受以下权益)",
+    flags=re.IGNORECASE,
+)
+MODEL_STREAM_FIRST_CHUNK_TIMEOUT_S = 12
+MODEL_STREAM_IDLE_TIMEOUT_S = 20
+MODEL_STREAM_OPEN_TIMEOUT_S = 12
 
 
 class ConversationAgent:
@@ -105,6 +119,35 @@ class ConversationAgent:
         self.max_context_tokens = 60000
         self._office_resolver = OfficeRequestResolver(self)
         self._office_runner = OfficeTaskRunner(self)
+        self._task_runtime = get_task_runtime_registry()
+        self._document_orchestrators = self._task_runtime._orchestrators
+
+    def _get_task_runtime(self):
+        runtime = getattr(self, "_task_runtime", None)
+        if runtime is None:
+            runtime = get_task_runtime_registry()
+            setattr(self, "_task_runtime", runtime)
+        local = getattr(self, "_document_orchestrators", None)
+        if isinstance(local, dict) and local is not runtime._orchestrators:
+            runtime._orchestrators.update(local)
+        self._document_orchestrators = runtime._orchestrators
+        return runtime
+
+    def _register_document_orchestrator(
+        self,
+        task_id: str,
+        orchestrator: Orchestrator,
+    ) -> Orchestrator:
+        runtime = self._get_task_runtime()
+        return runtime.register(task_id, orchestrator)
+
+    def _resolve_document_orchestrator(
+        self,
+        task_id: str,
+        snapshot: dict | None = None,
+    ) -> Orchestrator | None:
+        runtime = self._get_task_runtime()
+        return runtime.resolve(task_id, snapshot)
 
     def get_available_tools(self) -> list[ToolInfo]:
         """返回可用工具的展示信息"""
@@ -115,6 +158,12 @@ class ConversationAgent:
             )
             for t in BUILTIN_TOOLS
         ]
+
+    def _completion_options(self, *, temperature: float = 0.3) -> dict:
+        options = llm_completion_options()
+        if settings.llm_thinking_mode.strip().lower() == "disabled":
+            options["temperature"] = temperature
+        return options
 
     def chat(self, session: Session, user_input: str) -> str:
         """
@@ -150,11 +199,16 @@ class ConversationAgent:
         for _ in range(max_iterations):
             api_messages = self._build_api_messages(session)
 
-            response = self.client.chat.completions.create(
+            request_client = (
+                self.client.with_options(timeout=30, max_retries=0)
+                if hasattr(self.client, "with_options")
+                else self.client
+            )
+            response = request_client.chat.completions.create(
                 model=self.model,
                 messages=api_messages,
                 tools=BUILTIN_TOOLS,
-                temperature=0.3,
+                **self._completion_options(),
             )
 
             choice = response.choices[0]
@@ -185,6 +239,7 @@ class ConversationAgent:
                     Message(
                         role="assistant",
                         content=self._sanitize_assistant_text(assistant_msg.content or ""),
+                        reasoning_content=getattr(assistant_msg, "reasoning_content", None),
                         tool_calls=tool_call_infos,
                     )
                 )
@@ -206,10 +261,21 @@ class ConversationAgent:
                             session.status = SessionStatus.SAVING
                             session.touch()
                         # 检查必需参数
-                        if tool_name == "render_document_template" and not arguments.get("template_id"):
-                            tool_result = {"error": "render_document_template 缺少必需参数 template_id，请提供正确的参数"}
+                        if tool_name == "render_document_template" and not arguments.get(
+                            "template_id"
+                        ):
+                            tool_result = {
+                                "error": (
+                                    "render_document_template 缺少必需参数 template_id，"
+                                    "请提供正确的参数"
+                                )
+                            }
                         elif tool_name == "render_document_template" and not arguments.get("data"):
-                            tool_result = {"error": "render_document_template 缺少必需参数 data，请提供正确的参数"}
+                            tool_result = {
+                                "error": (
+                                    "render_document_template 缺少必需参数 data，请提供正确的参数"
+                                )
+                            }
                         else:
                             token = set_current_session_id(session.id)
                             try:
@@ -245,6 +311,7 @@ class ConversationAgent:
                 Message(
                     role="assistant",
                     content=final_reply,
+                    reasoning_content=getattr(assistant_msg, "reasoning_content", None),
                     metadata={"response_ms": _elapsed_ms(response_started_at)},
                 )
             )
@@ -321,40 +388,123 @@ class ConversationAgent:
                         )
                         break
 
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=api_messages,
-                tools=BUILTIN_TOOLS,
-                temperature=0.3,
-                stream=True,
+            request_client = (
+                self.client.with_options(timeout=30, max_retries=0)
+                if hasattr(self.client, "with_options")
+                else self.client
             )
+            open_executor = ThreadPoolExecutor(max_workers=1)
+            try:
+                open_response = open_executor.submit(
+                    request_client.chat.completions.create,
+                    model=self.model,
+                    messages=api_messages,
+                    tools=BUILTIN_TOOLS,
+                    stream=True,
+                    **self._completion_options(),
+                )
+                response = open_response.result(timeout=MODEL_STREAM_OPEN_TIMEOUT_S)
+            except FuturesTimeoutError:
+                final_content = (
+                    f"模型流连接超时：{MODEL_STREAM_OPEN_TIMEOUT_S} 秒内未建立响应。请重试。"
+                )
+                session.messages.append(
+                    Message(
+                        role="assistant",
+                        content=final_content,
+                        metadata={"response_ms": _elapsed_ms(response_started_at)},
+                    )
+                )
+                session.status = SessionStatus.ERROR
+                session.touch()
+                yield final_content
+                yield "\0DONE\0"
+                return
+            except Exception as exc:
+                final_content = f"模型调用失败：{exc}"
+                session.messages.append(
+                    Message(
+                        role="assistant",
+                        content=final_content,
+                        metadata={"response_ms": _elapsed_ms(response_started_at)},
+                    )
+                )
+                session.status = SessionStatus.ERROR
+                session.touch()
+                yield final_content
+                yield "\0DONE\0"
+                return
+            finally:
+                open_executor.shutdown(wait=False, cancel_futures=True)
 
-            # 收集流式响应
+            # Collect the stream behind explicit first-chunk and idle deadlines.
+            # The SDK timeout only covers request creation; an upstream stream
+            # can otherwise block forever on its next chunk and leave the
+            # persisted session in ``thinking``.
             content_chunks = []
+            reasoning_chunks = []
             tool_calls_data = {}  # id -> {name, arguments}
+            stream_executor = ThreadPoolExecutor(max_workers=1)
+            stream_iterator = iter(response)
+            received_chunk = False
+            try:
+                while True:
+                    next_chunk = stream_executor.submit(next, stream_iterator)
+                    timeout_s = (
+                        MODEL_STREAM_IDLE_TIMEOUT_S
+                        if received_chunk
+                        else MODEL_STREAM_FIRST_CHUNK_TIMEOUT_S
+                    )
+                    try:
+                        chunk = next_chunk.result(timeout=timeout_s)
+                    except StopIteration:
+                        break
+                    except FuturesTimeoutError:
+                        close = getattr(response, "close", None)
+                        if callable(close):
+                            close()
+                        phase = "首个响应分片" if not received_chunk else "后续响应分片"
+                        final_content = (
+                            f"模型流响应超时：{phase}在 {timeout_s} 秒内未返回。请重试。"
+                        )
+                        session.messages.append(
+                            Message(
+                                role="assistant",
+                                content=final_content,
+                                metadata={"response_ms": _elapsed_ms(response_started_at)},
+                            )
+                        )
+                        session.status = SessionStatus.ERROR
+                        session.touch()
+                        yield final_content
+                        yield "\0DONE\0"
+                        return
+                    received_chunk = True
+                    if not chunk.choices:
+                        continue
+                    delta = chunk.choices[0].delta
 
-            for chunk in response:
-                if not chunk.choices:
-                    continue
-                delta = chunk.choices[0].delta
+                    # 处理工具调用
+                    if delta.tool_calls:
+                        for tc in delta.tool_calls:
+                            idx = tc.index
+                            if idx not in tool_calls_data:
+                                tool_calls_data[idx] = {"id": tc.id, "name": "", "arguments": ""}
+                            if tc.id:
+                                tool_calls_data[idx]["id"] = tc.id
+                            if tc.function:
+                                if tc.function.name:
+                                    tool_calls_data[idx]["name"] = tc.function.name
+                                if tc.function.arguments:
+                                    tool_calls_data[idx]["arguments"] += tc.function.arguments
 
-                # 处理工具调用
-                if delta.tool_calls:
-                    for tc in delta.tool_calls:
-                        idx = tc.index
-                        if idx not in tool_calls_data:
-                            tool_calls_data[idx] = {"id": tc.id, "name": "", "arguments": ""}
-                        if tc.id:
-                            tool_calls_data[idx]["id"] = tc.id
-                        if tc.function:
-                            if tc.function.name:
-                                tool_calls_data[idx]["name"] = tc.function.name
-                            if tc.function.arguments:
-                                tool_calls_data[idx]["arguments"] += tc.function.arguments
-
-                # 收集文本，完成后统一清理 Markdown 再输出，避免页面出现原始标记。
-                if delta.content:
-                    content_chunks.append(delta.content)
+                    # 收集文本，完成后统一清理 Markdown 再输出，避免页面出现原始标记。
+                    if delta.content:
+                        content_chunks.append(delta.content)
+                    if getattr(delta, "reasoning_content", None):
+                        reasoning_chunks.append(delta.reasoning_content)
+            finally:
+                stream_executor.shutdown(wait=False, cancel_futures=True)
 
             # 如果有工具调用
             if tool_calls_data:
@@ -393,6 +543,7 @@ class ConversationAgent:
                     Message(
                         role="assistant",
                         content=self._sanitize_assistant_text("".join(content_chunks)),
+                        reasoning_content="".join(reasoning_chunks) or None,
                         tool_calls=tool_call_infos,
                     )
                 )
@@ -413,10 +564,24 @@ class ConversationAgent:
                             session.status = SessionStatus.SAVING
                             session.touch()
                         # 检查必需参数
-                        if tc_info.name == "render_document_template" and not tc_info.arguments.get("template_id"):
-                            tool_result = {"error": "render_document_template 缺少必需参数 template_id，请提供正确的参数"}
-                        elif tc_info.name == "render_document_template" and not tc_info.arguments.get("data"):
-                            tool_result = {"error": "render_document_template 缺少必需参数 data，请提供正确的参数"}
+                        if tc_info.name == "render_document_template" and not tc_info.arguments.get(
+                            "template_id"
+                        ):
+                            tool_result = {
+                                "error": (
+                                    "render_document_template 缺少必需参数 template_id，"
+                                    "请提供正确的参数"
+                                )
+                            }
+                        elif (
+                            tc_info.name == "render_document_template"
+                            and not tc_info.arguments.get("data")
+                        ):
+                            tool_result = {
+                                "error": (
+                                    "render_document_template 缺少必需参数 data，请提供正确的参数"
+                                )
+                            }
                         else:
                             token = set_current_session_id(session.id)
                             try:
@@ -457,6 +622,7 @@ class ConversationAgent:
                 Message(
                     role="assistant",
                     content=final_content,
+                    reasoning_content="".join(reasoning_chunks) or None,
                     metadata={"response_ms": _elapsed_ms(response_started_at)},
                 )
             )
@@ -493,12 +659,27 @@ class ConversationAgent:
                 for call in tool_calls
             ],
         }
-        document_job = self._document_job_for_file_write(pending["tool_calls"])
-        document_job.transition(DocumentJobStatus.AWAITING_CONFIRMATION)
-        pending["document_job"] = document_job.model_dump(mode="json")
-        task_id = document_job.job_id
         description = _describe_file_write(tool_calls)
         preview = _build_content_preview(tool_calls)
+        actions = [
+            Action(
+                tool_name=call.name,
+                action_type=ActionType.EXPORT if call.name == "save_content" else ActionType.WRITE,
+                description=f"{description}（{call.name}）",
+                params=call.arguments,
+            )
+            for call in tool_calls
+        ]
+        orchestrator = Orchestrator()
+        task = orchestrator.start_planned_document(
+            user_input=session.messages[-1].content if session.messages else description,
+            action=actions,
+            plan_display=preview,
+            expected_output=description,
+        )
+        self._register_document_orchestrator(task.task_id, orchestrator)
+        pending["orchestrator_task_id"] = task.task_id
+        pending["orchestrator_snapshot"] = orchestrator.snapshot_task(task.task_id)
         reply = f"内容已准备好，{description}。请回复“确认”后写入文件。"
         session.messages.append(
             Message(
@@ -506,23 +687,20 @@ class ConversationAgent:
                 content=reply,
                 metadata={
                     "pending_file_write": pending,
-                    "document_job": document_job.model_dump(mode="json"),
                     "response_ms": _elapsed_ms(response_started_at),
                     "task_event": {
-                        "task_id": task_id,
+                        "task_id": task.task_id,
                         "status": "awaiting_confirm",
                         "task_type": "文件写入",
+                        "runtime_mode": "document",
+                        "execution_path": "direct_chat_tool",
+                        "artifact_kind": "file",
                         "plan_display": preview,
-                        "confirmation_request": {
-                            "kind": "plan_review",
-                            "stage": "planned",
-                            "message": f"即将{description}，确认后写入文件。",
-                            "blocking": True,
-                            "options": ["approve", "reject"],
-                        },
+                        "confirmation_request": task.confirmation_request.model_dump(mode="json"),
                         "message": None,
                         "error": None,
                         "result": None,
+                        "task_snapshot": pending["orchestrator_snapshot"],
                     },
                 },
             )
@@ -530,56 +708,6 @@ class ConversationAgent:
         session.status = SessionStatus.AWAITING_CONFIRMATION
         session.touch()
         return reply
-
-    @staticmethod
-    def _document_format_for_file_write(raw_calls: list[dict]) -> DocumentFormat:
-        first_call = raw_calls[0] if raw_calls else {}
-        name = str(first_call.get("name") or "")
-        arguments = first_call.get("arguments") or {}
-        if name == "create_presentation_from_outline" or name.endswith("pptx"):
-            return DocumentFormat.PPTX
-        if name.endswith("xlsx") or str(arguments.get("format") or "").lower() == "xlsx":
-            return DocumentFormat.XLSX
-        if str(arguments.get("format") or "").lower() == "pdf":
-            return DocumentFormat.PDF
-        return DocumentFormat.DOCX
-
-    def _document_job_for_file_write(self, raw_calls: list[dict]) -> DocumentJob:
-        first_call = raw_calls[0] if raw_calls else {}
-        arguments = first_call.get("arguments") or {}
-        data = arguments.get("data") if isinstance(arguments.get("data"), dict) else {}
-        title = str(
-            data.get("title")
-            or arguments.get("title")
-            or arguments.get("filename")
-            or "未命名文档"
-        ).strip()
-        return DocumentJob(
-            topic=title or "未命名文档",
-            output_format=self._document_format_for_file_write(raw_calls),
-            plan=DocumentPlan(
-                summary=_build_content_preview(
-                    [
-                        ToolCallInfo(
-                            id=str(call.get("id") or ""),
-                            name=str(call.get("name") or ""),
-                            arguments=dict(call.get("arguments") or {}),
-                        )
-                        for call in raw_calls
-                    ]
-                ),
-                compose_tool=str(first_call.get("name") or "file_write"),
-                compose_payload={"tool_calls": raw_calls},
-            ),
-        )
-
-    def _document_job_from_pending_file_write(self, pending: dict) -> DocumentJob:
-        serialized = pending.get("document_job")
-        if isinstance(serialized, dict):
-            return DocumentJob.model_validate(serialized)
-        job = self._document_job_for_file_write(list(pending.get("tool_calls") or []))
-        job.transition(DocumentJobStatus.AWAITING_CONFIRMATION)
-        return job
 
     def _complete_pending_file_write(
         self,
@@ -600,8 +728,11 @@ class ConversationAgent:
             return None
 
         pending = (pending_message.metadata or {}).get("pending_file_write") or {}
-        document_job = self._document_job_from_pending_file_write(pending)
-        original_task_id = document_job.job_id
+        task_id = str(pending.get("orchestrator_task_id") or "")
+        orchestrator = self._resolve_document_orchestrator(
+            task_id,
+            pending.get("orchestrator_snapshot"),
+        )
 
         intent = _parse_confirmation_intent(user_input)
         session.messages.append(Message(role="user", content=user_input))
@@ -617,10 +748,9 @@ class ConversationAgent:
             session.status = SessionStatus.AWAITING_CONFIRMATION
             session.touch()
             return reply, []
-        if intent is False:
-            reply = "已取消，本次没有写入任何文件。"
+        if orchestrator is None or not task_id:
+            reply = "无法恢复待确认的文件写入任务；为避免未确认写入，本次不会执行。请重新发起请求。"
             pending_message.metadata["pending_file_write"] = {}
-            document_job.transition(DocumentJobStatus.CANCELLED)
             session.messages.append(
                 Message(
                     role="assistant",
@@ -628,12 +758,34 @@ class ConversationAgent:
                     metadata={
                         "response_ms": _elapsed_ms(response_started_at),
                         "task_event": {
-                            "task_id": original_task_id,
+                            "task_id": task_id or None,
+                            "status": "failed",
+                            "task_type": "文件写入",
+                            "message": reply,
+                            "error": "orchestrator runtime unavailable",
+                        },
+                    },
+                )
+            )
+            session.status = SessionStatus.ERROR
+            session.touch()
+            return reply, []
+        if intent is False:
+            reply = "已取消，本次没有写入任何文件。"
+            pending_message.metadata["pending_file_write"] = {}
+            orchestrator.reject_confirmation(task_id)
+            session.messages.append(
+                Message(
+                    role="assistant",
+                    content=reply,
+                    metadata={
+                        "response_ms": _elapsed_ms(response_started_at),
+                        "task_event": {
+                            "task_id": task_id,
                             "status": "rejected",
                             "task_type": "文件写入",
                             "message": "已取消文件写入。",
                         },
-                        "document_job": document_job.model_dump(mode="json"),
                     },
                 )
             )
@@ -643,18 +795,22 @@ class ConversationAgent:
 
         raw_calls = list(pending.get("tool_calls") or [])
         pending_message.metadata["pending_file_write"] = {}
-        document_job.transition(DocumentJobStatus.GENERATING)
         results: list[tuple[str, dict]] = []
-        for raw_call in raw_calls:
-            name = str(raw_call.get("name") or "")
-            arguments = raw_call.get("arguments") or {}
+        raw_call_ids = [str(raw_call.get("id") or "") for raw_call in raw_calls]
+        raw_call_index = 0
+
+        def execute_action(action: Action) -> dict:
+            nonlocal raw_call_index
+            call_id = raw_call_ids[raw_call_index] if raw_call_index < len(raw_call_ids) else ""
+            raw_call_index += 1
+            name = action.tool_name
             tool_func = get_tool_func(name)
             if tool_func is None:
                 result = {"error": f"未知工具: {name}"}
             else:
                 token = set_current_session_id(session.id)
                 try:
-                    result = tool_func(**arguments)
+                    result = tool_func(**action.params)
                 except Exception as exc:
                     result = {"error": f"工具执行失败: {exc}"}
                 finally:
@@ -665,68 +821,71 @@ class ConversationAgent:
                     role="tool",
                     content=json.dumps(result, ensure_ascii=False),
                     tool_name=name,
-                    tool_call_id=str(raw_call.get("id") or ""),
+                    tool_call_id=call_id,
                 )
             )
+            return result
 
-        errors = [result.get("error") for _, result in results if result.get("error")]
-        if errors:
-            reply = f"文件写入失败：{errors[0]}"
-            document_job.transition(DocumentJobStatus.FAILED, error=str(errors[0]))
+        orchestrator.confirm(task_id)
+        execution = orchestrator.execute_document(
+            task_id,
+            execute_action=execute_action,
+            verify_action=self._verify_file_write_action,
+        )
+        if not execution["success"]:
+            error = execution.get("error") or (execution.get("verification") or {}).get("error")
+            reply = f"文件写入失败：{error or '校验未通过'}"
             result_task_event = {
-                "task_id": original_task_id,
+                "task_id": task_id,
                 "status": "failed",
                 "task_type": "文件写入",
+                "runtime_mode": "document",
+                "execution_path": "direct_chat_tool",
                 "message": reply,
-                "error": errors[0],
+                "error": error,
+                "result": execution,
+                "task_snapshot": orchestrator.snapshot_task(task_id),
             }
             session.status = SessionStatus.ERROR
         else:
             output_paths = [
-                str(result.get("file_path")) for _, result in results if result.get("file_path")
+                str(result.get("file_path") or result.get("output_path"))
+                for _, result in results
+                if result.get("file_path") or result.get("output_path")
             ]
             reply = "文件已生成并保存。"
             if output_paths:
                 reply = f"文件已生成并保存：{output_paths[-1]}"
-            for _name, result in results:
-                file_path = str(result.get("file_path") or "").strip()
-                if not file_path:
-                    continue
-                output_format = str(result.get("format") or "").lower()
-                try:
-                    artifact_format = DocumentFormat(output_format)
-                except ValueError:
-                    artifact_format = document_job.output_format
-                document_job.add_artifact(
-                    DocumentArtifact(
-                        title=str(result.get("title") or file_path.rsplit("/", 1)[-1].rsplit(".", 1)[0]),
-                        file_path=file_path,
-                        output_format=artifact_format,
-                        content_id=result.get("content_id") or result.get("id"),
-                    )
-                )
-            document_job.transition(DocumentJobStatus.VALIDATING)
-            document_job.transition(DocumentJobStatus.COMPLETED)
             output_files = [
                 {
-                    "content_id": artifact.content_id,
-                    "title": artifact.title,
-                    "file_path": artifact.file_path,
-                    "output_format": artifact.output_format.value,
+                    "content_id": result.get("content_id") or result.get("id"),
+                    "title": str(
+                        result.get("title")
+                        or str(result.get("file_path") or result.get("output_path")).rsplit("/", 1)[
+                            -1
+                        ]
+                    ),
+                    "file_path": str(result.get("file_path") or result.get("output_path")),
+                    "output_format": str(result.get("format") or ""),
                 }
-                for artifact in document_job.artifacts
+                for _name, result in results
+                if result.get("file_path") or result.get("output_path")
             ]
             result_task_event = {
-                "task_id": original_task_id,
+                "task_id": task_id,
                 "status": "done",
                 "task_type": "文件写入",
+                "runtime_mode": "document",
+                "execution_path": "direct_chat_tool",
                 "message": reply,
                 "result": {
-                    "file_path": output_paths[-1],
+                    "success": True,
+                    "file_path": output_paths[-1] if output_paths else None,
                     "output_files": output_files,
                 }
                 if output_paths
-                else None,
+                else {"success": True, "output_files": []},
+                "task_snapshot": orchestrator.snapshot_task(task_id),
             }
             session.status = SessionStatus.IDLE
         session.messages.append(
@@ -736,12 +895,52 @@ class ConversationAgent:
                 metadata={
                     "response_ms": _elapsed_ms(response_started_at),
                     "task_event": result_task_event,
-                    "document_job": document_job.model_dump(mode="json"),
                 },
             )
         )
         session.touch()
         return reply, results
+
+    @staticmethod
+    def _verify_file_write_action(action: Action, output: dict) -> dict:
+        """Re-read file-backed tool outputs before the orchestrator marks them done."""
+        file_path = str(
+            output.get("file_path")
+            or output.get("output_path")
+            or action.params.get("file_path")
+            or ""
+        ).strip()
+        if not file_path:
+            return {
+                "passed": False,
+                "checks": [
+                    {
+                        "name": f"{action.tool_name}_verification_target",
+                        "passed": False,
+                        "detail": (
+                            "工具未返回或声明可重新读取的文件路径，拒绝将副作用标记为已校验。"
+                        ),
+                    }
+                ],
+            }
+        path = Path(file_path)
+        exists = path.is_file()
+        non_empty = exists and path.stat().st_size > 0
+        return {
+            "passed": exists and non_empty,
+            "checks": [
+                {
+                    "name": f"output_file_{path.name}_exists",
+                    "passed": exists,
+                    "detail": file_path,
+                },
+                {
+                    "name": f"output_file_{path.name}_not_empty",
+                    "passed": non_empty,
+                    "detail": "文件为空" if exists and not non_empty else file_path,
+                },
+            ],
+        }
 
     @staticmethod
     def _estimate_tokens(text: str) -> int:
@@ -782,7 +981,7 @@ class ConversationAgent:
                     },
                     {"role": "user", "content": conversation_text},
                 ],
-                temperature=0.2,
+                **self._completion_options(temperature=0.2),
                 max_tokens=600,
             )
             return resp.choices[0].message.content or ""
@@ -841,6 +1040,11 @@ class ConversationAgent:
                         {
                             "role": "assistant",
                             "content": m.content or None,
+                            **(
+                                {"reasoning_content": m.reasoning_content}
+                                if m.reasoning_content
+                                else {}
+                            ),
                             "tool_calls": [
                                 {
                                     "id": tc.id or f"call_{i}",
@@ -912,6 +1116,209 @@ class ConversationAgent:
             resolver = OfficeRequestResolver(self)
             self._office_resolver = resolver
         return resolver
+
+    def _content_context_resolver(self) -> ContentContextResolver:
+        resolver = getattr(self, "_content_context", None)
+        if resolver is None:
+            resolver = ContentContextResolver(self._infer_content_binding_with_llm)
+            self._content_context = resolver
+        return resolver
+
+    def _infer_content_binding_with_llm(self, prompt: str) -> str | None:
+        try:
+            response = self.client.chat.completions.create(
+                model=self.model,
+                messages=[{"role": "system", "content": prompt}],
+                max_tokens=80,
+                **self._completion_options(temperature=0),
+            )
+            return response.choices[0].message.content
+        except Exception:
+            return None
+
+    def _resolve_content_binding(self, session: Session, user_input: str) -> dict:
+        store = get_document_store()
+        documents = store.list_by_session(session.id)
+        candidates = [
+            {
+                "id": document.id,
+                "title": document.title,
+                "updated_at": document.updated_at.isoformat(),
+            }
+            for document in documents
+        ]
+        decision = self._content_context_resolver().resolve(
+            user_input=user_input,
+            active_content_id=session.active_content_id,
+            candidates=candidates,
+        )
+        if decision.get("decision") == "reuse_current":
+            session.active_content_id = decision["content_id"]
+            session.active_content_title = decision["title"]
+            session.touch()
+        return decision
+
+    def _prepare_bound_content_task_payload(
+        self,
+        session: Session,
+        user_input: str,
+        doc_kind: str,
+        binding: dict,
+    ) -> dict | None:
+        if doc_kind != "docx":
+            return {
+                "topic": str(binding.get("title") or "当前内容"),
+                "focus": "current_content",
+                "clarification_mode": "chat",
+                "clarification_message": (
+                    "当前版本只能直接整理为 Word；如需基于这份内容制作 PPT，"
+                    "请说明页面结构和展示重点。"
+                ),
+            }
+        content_id = str(binding.get("content_id") or "")
+        document = get_document_store().get(content_id)
+        if document is None or document.session_id != session.id or not document.content.strip():
+            return {
+                "topic": str(binding.get("title") or "当前内容"),
+                "focus": "current_content",
+                "clarification_mode": "chat",
+                "clarification_message": (
+                    "当前内容没有可恢复的完整正文，不能安全地据此生成 Word。"
+                    "请先提供正文或重新生成草稿。"
+                ),
+            }
+
+        revised_content = document.content
+        charts: list[dict] = []
+        if self._bound_request_needs_revision(user_input):
+            revision = self._revise_bound_content(
+                document.title,
+                document.content,
+                user_input,
+            )
+            if revision is None:
+                return {
+                    "topic": document.title,
+                    "focus": "current_content",
+                    "clarification_mode": "chat",
+                    "clarification_message": (
+                        "我已绑定当前草稿，但未能可靠完成这次修改计划；"
+                        "请补充希望保留或删除哪些表格、章节或数据。"
+                    ),
+                }
+            revised_content, charts = revision
+
+        operation = (
+            "按你的要求修订当前草稿并导出 Word"
+            if revised_content != document.content
+            else "将当前草稿整理并导出 Word"
+        )
+        return {
+            "topic": document.title,
+            "focus": "current_content",
+            "user_input": user_input,
+            "plan_display": f"当前内容：{document.title}\n处理：{operation}\n产物：Word 文档",
+            "compose_payload": {
+                "_compose_tool": "export_revised_content_as_docx",
+                "source_content_id": document.id,
+                "content": revised_content,
+                "title": document.title,
+                "filename": document.title,
+                "charts": charts,
+            },
+            "stage_timings_ms": {},
+            "research_summary": {"reused": True, "queries": [], "source_count": 0},
+            "content_binding": binding,
+        }
+
+    @staticmethod
+    def _build_content_binding_clarification(doc_kind: str, binding: dict) -> dict:
+        document_name = "PPT" if doc_kind == "ppt" else "Word 文档"
+        title = str(binding.get("title") or "当前内容")
+        return {
+            "topic": title,
+            "focus": "current_content",
+            "clarification_mode": "chat",
+            "clarification_message": (
+                f"我当前绑定的是《{title}》。你是要继续处理它，还是要新建一份"
+                f"{document_name}？如果新建，请直接补充新主题。"
+            ),
+        }
+
+    @staticmethod
+    def _bound_request_needs_revision(user_input: str) -> bool:
+        pattern = r"(?:增|删|减|改|调整|精简|压缩|扩写|重写|润色|表格|图表|图形|章节|内容|要点)"
+        return bool(re.search(pattern, user_input))
+
+    def _revise_bound_content(
+        self,
+        title: str,
+        content: str,
+        user_input: str,
+    ) -> tuple[str, list[dict]] | None:
+        prompt = (
+            "你是文档修订角色。根据用户要求修订现有 Markdown 草稿，只输出修订后的完整正文，"
+            "不解释、不加代码围栏。必须保留原主题、主要结构、已有事实和数据；不能编造。"
+            "若用户要求减少表格，保留最有价值的表格，其余改成简洁段落或列表。"
+            "如果用户要求要点、概括或图表：每个要点至少写出结论、数据证据和影响/策略，"
+            "不得只写一句数据罗列。可将 2 到 4 组有明确数值来源的数据写成图表规格，"
+            "每行一个，格式严格为：<!--DOCFLOW_CHART {JSON}-->。JSON 必须包含 title、"
+            "after_heading、categories（字符串数组）、series_name、values（数字数组），"
+            "categories 和 values 长度相同；只能使用原稿已有数值。\n"
+            f"标题：{title}\n用户要求：{user_input}\n现有草稿：\n{content}"
+        )
+        try:
+            response = self.client.chat.completions.create(
+                model=self.model,
+                messages=[{"role": "system", "content": prompt}],
+                max_tokens=min(12000, max(2000, int(len(content) / 1.2))),
+                **self._completion_options(temperature=0.2),
+            )
+            revised = str(response.choices[0].message.content or "").strip()
+        except Exception:
+            return None
+        revised, charts = self._extract_docflow_chart_specs(revised)
+        minimum_length = max(400, int(len(content) * 0.5))
+        if content.count("#") >= 10 and re.search(r"(?:要点|摘要|简报)", title + user_input):
+            minimum_length = max(minimum_length, 2800)
+        if len(revised) < minimum_length:
+            return None
+        return revised, charts
+
+    @staticmethod
+    def _extract_docflow_chart_specs(content: str) -> tuple[str, list[dict]]:
+        pattern = re.compile(r"<!--DOCFLOW_CHART\s+(\{.*?\})\s*-->")
+        charts: list[dict] = []
+        for raw_spec in pattern.findall(content):
+            try:
+                spec = json.loads(raw_spec)
+            except (TypeError, ValueError):
+                continue
+            categories = spec.get("categories")
+            values = spec.get("values")
+            if (
+                not isinstance(categories, list)
+                or not isinstance(values, list)
+                or not 2 <= len(categories) <= 8
+                or len(categories) != len(values)
+                or not all(isinstance(item, str) and item.strip() for item in categories)
+                or not all(isinstance(item, (int, float)) for item in values)
+            ):
+                continue
+            title = str(spec.get("title") or "").strip()
+            after_heading = str(spec.get("after_heading") or "").strip()
+            series_name = str(spec.get("series_name") or "数值").strip()
+            if title and after_heading:
+                charts.append(
+                    {
+                        "title": title,
+                        "after_heading": after_heading,
+                        "categories": categories,
+                        "series_name": series_name,
+                        "values": values,
+                    }
+                )
+        return pattern.sub("", content).strip(), charts
 
     def _office_task_runner(self) -> OfficeTaskRunner:
         runner = getattr(self, "_office_runner", None)
@@ -1006,16 +1413,29 @@ class ConversationAgent:
         session: Session,
         user_input: str,
         doc_kind: str,
+        *,
+        topic_override: str | None = None,
     ) -> dict | None:
-        context = self._office_request_resolver().resolve_office_request_context(
+        resolver = self._office_request_resolver()
+        context = resolver.resolve_office_request_context(
             session,
             user_input,
             doc_kind,
         )
         if context is None:
             return None
-        topic = str(context.get("topic") or "").strip()
+        topic = str(topic_override or context.get("topic") or "").strip()
         focus = str(context.get("focus") or "overview")
+        document_intent = dict(context.get("document_intent") or {})
+        if topic_override:
+            classify_intent = getattr(resolver, "classify_document_intent", None)
+            if callable(classify_intent):
+                document_intent = classify_intent(
+                    user_input=user_input,
+                    doc_kind=doc_kind,
+                    topic=topic,
+                    focus=focus,
+                )
         clarification_message = str(context.get("clarification_message") or "").strip()
         if clarification_message:
             return {
@@ -1023,6 +1443,28 @@ class ConversationAgent:
                 "focus": focus,
                 "clarification_message": clarification_message,
             }
+        annual_scope_clarification = self._build_incomplete_annual_scope_clarification(
+            user_input,
+            topic,
+            doc_kind,
+        )
+        if annual_scope_clarification:
+            return {
+                "topic": topic,
+                "focus": focus,
+                "clarification_mode": "task",
+                "clarification_message": annual_scope_clarification,
+            }
+        planner = getattr(resolver, "plan_document_semantics", None)
+        semantic_plan = (
+            planner(
+                topic=topic,
+                doc_kind=doc_kind,
+                document_intent=document_intent,
+            )
+            if callable(planner)
+            else {}
+        )
 
         retrieval_started_at = perf_counter()
         artifact = context.get("research_artifact")
@@ -1037,23 +1479,71 @@ class ConversationAgent:
                 user_input,
                 doc_kind,
                 focus,
+                document_intent,
+                semantic_plan,
             )
             queries = [
-                str(packet.get("query") or "")
-                for packet in source_packets
-                if packet.get("query")
+                str(packet.get("query") or "") for packet in source_packets if packet.get("query")
             ]
             reused = False
         retrieval_ms = _elapsed_ms(retrieval_started_at)
 
+        search_errors = [
+            str(packet.get("error") or "").strip()
+            for packet in source_packets
+            if str(packet.get("error") or "").strip()
+        ]
+        if search_errors:
+            document_name = "PPT" if doc_kind == "ppt" else "Word 文档"
+            return {
+                "topic": topic,
+                "focus": focus,
+                "clarification_mode": "task",
+                "clarification_message": (
+                    f"《{topic}》{document_name}的主题和交付范围已明确，但资料检索暂时不可用："
+                    f"{search_errors[0]}。\n\n"
+                    "你可以直接：上传文件或粘贴资料链接；回复“重试检索”；"
+                    "或确认先制作不依赖实时数据的说明版。"
+                ),
+                "stage_timings_ms": {"retrieval": retrieval_ms},
+            }
+
         synthesis_started_at = perf_counter()
         output_format = "pptx" if doc_kind == "ppt" else "docx"
-        structure = self._synthesize_office_structure(topic, source_packets, output_format, focus)
+        structure = self._synthesize_office_structure(
+            topic,
+            source_packets,
+            output_format,
+            focus,
+            document_intent,
+            semantic_plan,
+            user_input,
+        )
         synthesis_ms = _elapsed_ms(synthesis_started_at)
 
         if doc_kind == "ppt":
             slides = structure.get("slides") or structure.get("sections") or []
             slides = self._normalize_ppt_sections(topic, slides, focus, source_packets)
+            slides = self._ensure_requested_ppt_length(
+                topic,
+                slides,
+                user_input,
+                source_packets,
+            )
+            quality_issues = self._validate_ppt_plan(
+                topic=topic,
+                user_input=user_input,
+                slides=slides,
+                source_packets=source_packets,
+            )
+            if quality_issues:
+                return self._build_quality_clarification_payload(
+                    topic=topic,
+                    focus=focus,
+                    doc_kind=doc_kind,
+                    quality_issues=quality_issues,
+                    user_input=user_input,
+                )
             compose_payload = {
                 "title": str(structure.get("title") or topic),
                 "subtitle": str(structure.get("subtitle") or "基于公开资料整理"),
@@ -1066,6 +1556,19 @@ class ConversationAgent:
                 for index, slide in enumerate(slides)
             )
         else:
+            quality_issues = self._validate_docx_plan(
+                topic=topic,
+                structure=structure,
+                source_packets=source_packets,
+            )
+            if quality_issues:
+                return self._build_quality_clarification_payload(
+                    topic=topic,
+                    focus=focus,
+                    doc_kind=doc_kind,
+                    quality_issues=quality_issues,
+                    user_input=user_input,
+                )
             # 确保传递所有模板需要的字段
             compose_payload = {
                 "template_id": "business_report_docx",
@@ -1098,8 +1601,95 @@ class ConversationAgent:
                 "source_count": sum(len(packet.get("results") or []) for packet in source_packets),
                 "queries": queries,
                 "reused": reused,
+                "document_intent": document_intent,
+                "semantic_plan": semantic_plan,
             },
+            "document_intent": document_intent,
+            "semantic_plan": semantic_plan,
         }
+
+    @staticmethod
+    def _build_incomplete_annual_scope_clarification(
+        user_input: str,
+        topic: str,
+        doc_kind: str,
+    ) -> str:
+        """Do not silently treat an in-progress year as a completed annual report."""
+        match = re.search(r"\b(20\d{2})\s*年度", user_input)
+        if not match:
+            return ""
+        requested_year = int(match.group(1))
+        today = date.today()
+        ytd_pattern = r"(?:截至目前|截至今日|年初至今|YTD|截至\d{1,2}月)"
+        has_ytd_scope = bool(re.search(ytd_pattern, user_input))
+        if requested_year != today.year or today.month == 12 or has_ytd_scope:
+            return ""
+        noun = "PPT" if doc_kind == "ppt" else "报告"
+        return (
+            f"{requested_year} 年还未结束，不能把它当作完整年度数据来制作《{topic}》{noun}。\n\n"
+            "请直接回复一个选项：\n"
+            f"1. 做 {requested_year} 年截至目前的数据版；\n"
+            f"2. 做 2025 全年与 {requested_year} 年截至目前的对比版；\n"
+            f"3. 做 {requested_year} 年展望版。\n\n"
+            "我会按你的选择补充数据、生成 12 页计划，再请你确认。"
+        )
+
+    @staticmethod
+    def _build_quality_clarification_payload(
+        *,
+        topic: str,
+        focus: str,
+        doc_kind: str,
+        quality_issues: list[str],
+        user_input: str,
+    ) -> dict:
+        """Turn quality failures into a persistent ambiguity-resolution task."""
+        document_name = "PPT" if doc_kind == "ppt" else "Word 文档"
+        reasons: list[str] = []
+        if any("可用资料" in issue for issue in quality_issues):
+            reasons.append("当前检索到的可靠资料不足")
+        if any("有效信息不足" in issue for issue in quality_issues):
+            reasons.append("部分计划章节缺少可核验的指标、案例或方法说明")
+        if any("正文少于" in issue or "章节数量少于" in issue for issue in quality_issues):
+            reasons.append("当前正文量未达到可交付文档的最低基线")
+        if any("无效网页内容" in issue for issue in quality_issues):
+            reasons.append("部分检索结果属于无效网页内容，不能作为文档依据")
+        if not reasons:
+            reasons.append("当前资料还不足以支撑一份可靠的成品")
+        if ConversationAgent._has_explicit_document_scope(user_input):
+            next_step = (
+                "主题、范围和页数已经明确。我没有检索到足够可核验的公开资料，"
+                "因此暂不能把它包装成“数据支撑”的成品。\n\n"
+                "请直接选择一种继续方式：提供可优先使用的资料或链接；"
+                "确认先制作不依赖量化数据的说明版；或稍后重试检索。"
+            )
+        else:
+            next_step = (
+                "请补充一个方向后继续：时间范围与受众（例如“2025 年度、面向投资者、10 页”）；"
+                "可优先使用的资料或链接；或确认先制作不依赖量化数据的说明稿。"
+            )
+        return {
+            "topic": topic,
+            "focus": focus,
+            "clarification_mode": "task",
+            "clarification_message": (
+                f"《{topic}》{document_name}的当前资料还不足以支撑可靠成品："
+                f"{'；'.join(reasons)}。\n\n"
+                f"{next_step}"
+            ),
+            "quality_issues": quality_issues,
+        }
+
+    @staticmethod
+    def _has_explicit_document_scope(user_input: str) -> bool:
+        """Recognize a complete delivery brief so evidence gaps are not mislabelled as ambiguity."""
+        text = user_input or ""
+        has_timeframe = bool(
+            re.search(r"(?:19|20)\d{2}\s*(?:[-—至到/]\s*(?:19|20)?\d{2})?\s*年?", text)
+        )
+        has_audience = bool(re.search(r"面向\s*[^，。；、\s]{2,20}", text))
+        has_page_count = bool(re.search(r"\d{1,2}\s*(?:页|页PPT|张)", text, flags=re.IGNORECASE))
+        return has_timeframe and has_audience and has_page_count
 
     def _apply_direct_document_payload(
         self,
@@ -1112,6 +1702,37 @@ class ConversationAgent:
     ) -> str:
         topic = str(payload.get("topic") or "当前主题")
         focus = str(payload.get("focus") or "overview")
+        error = str(payload.get("error") or "").strip()
+        if error:
+            orchestrator = Orchestrator()
+            task = orchestrator.start_ambiguity_document(
+                user_input=user_input,
+                ambiguities=[error],
+            )
+            orchestrator.fail_task(task.task_id, error)
+            self._register_document_orchestrator(task.task_id, orchestrator)
+            message = Message(
+                role="assistant",
+                content=error,
+                metadata={
+                    "response_ms": _elapsed_ms(response_started_at),
+                    "task_event": self._office_task_runner().build_inflight_office_task_event(
+                        doc_kind,
+                        topic,
+                        focus,
+                        "failed",
+                        error,
+                        error=error,
+                        user_input=user_input,
+                        job_id=task.task_id,
+                    ),
+                    "task_snapshot": orchestrator.snapshot_task(task.task_id),
+                },
+            )
+            session.messages.append(message)
+            session.status = SessionStatus.ERROR
+            session.touch()
+            return error
         clarification_message = str(payload.get("clarification_message") or "").strip()
         if clarification_message:
             if payload.get("clarification_mode") == "chat":
@@ -1156,8 +1777,52 @@ class ConversationAgent:
         session.touch()
         return message.content
 
-    def _create_office_pending_message(self, **kwargs) -> Message:
-        return self._office_task_runner().create_office_pending_message(**kwargs)
+    def _create_office_pending_message(
+        self,
+        *,
+        orchestrator: Orchestrator | None = None,
+        task_id: str | None = None,
+        **kwargs,
+    ) -> Message:
+        doc_kind = str(kwargs["doc_kind"])
+        topic = str(kwargs["topic"])
+        compose_payload = dict(kwargs["compose_payload"])
+        compose_tool = str(compose_payload.pop("_compose_tool", "") or "")
+        if not compose_tool:
+            compose_tool = (
+                "create_presentation_from_outline"
+                if doc_kind == "ppt"
+                else "render_document_template"
+            )
+        action = Action(
+            tool_name=compose_tool,
+            action_type=ActionType.WRITE,
+            description=f"生成《{topic}》{'PPT' if doc_kind == 'ppt' else 'Word 报告'}",
+            params=compose_payload,
+        )
+        if orchestrator is not None and task_id:
+            task = orchestrator.replace_ambiguity_with_planned_document(
+                task_id,
+                user_input=str(kwargs["user_input"]),
+                action=action,
+                plan_display=str(kwargs["plan_display"]),
+                expected_output=f"{topic}.{'pptx' if doc_kind == 'ppt' else 'docx'}",
+            )
+        else:
+            orchestrator = Orchestrator()
+            task = orchestrator.start_planned_document(
+                user_input=str(kwargs["user_input"]),
+                action=action,
+                plan_display=str(kwargs["plan_display"]),
+                expected_output=f"{topic}.{'pptx' if doc_kind == 'ppt' else 'docx'}",
+            )
+        self._register_document_orchestrator(task.task_id, orchestrator)
+        return self._office_task_runner().create_office_pending_message(
+            **kwargs,
+            orchestrator_task_id=task.task_id,
+            task_snapshot=orchestrator.snapshot_task(task.task_id),
+            confirmation_request=task.confirmation_request.model_dump(),
+        )
 
     def _create_office_clarification_message(
         self,
@@ -1168,23 +1833,31 @@ class ConversationAgent:
         clarification_message: str,
         original_user_input: str,
         response_started_at: float,
+        orchestrator: Orchestrator | None = None,
+        task_id: str | None = None,
     ) -> Message:
         noun = "PPT" if doc_kind == "ppt" else "Word 报告"
+        if orchestrator is not None and task_id:
+            task = orchestrator.get_task(task_id)
+            if task is None:
+                raise ValueError(f"Task {task_id} not found")
+        else:
+            orchestrator = Orchestrator()
+            task = orchestrator.start_ambiguity_document(
+                user_input=original_user_input,
+                ambiguities=[clarification_message],
+            )
+        self._register_document_orchestrator(task.task_id, orchestrator)
         task_event = {
-            "task_id": f"office_{doc_kind}_{topic}_clarify",
+            "task_id": task.task_id,
             "status": "awaiting_confirm",
             "task_type": f"资料增强型{noun}需求确认",
             "runtime_mode": "document",
             "execution_path": "research_then_document",
             "message": "需要先补充具体修改方向。",
             "steps": [{"label": "确认主题与范围", "status": "active"}],
-            "confirmation_request": {
-                "kind": "ambiguity_resolution",
-                "stage": "clarifying",
-                "message": clarification_message,
-                "blocking": True,
-                "options": ["approve", "reject"],
-            },
+            "confirmation_request": task.confirmation_request.model_dump(mode="json"),
+            "task_snapshot": orchestrator.snapshot_task(task.task_id),
             **self._build_office_task_context(
                 user_input=original_user_input,
                 doc_kind=doc_kind,
@@ -1196,10 +1869,10 @@ class ConversationAgent:
             content=clarification_message,
             metadata={
                 "response_ms": _elapsed_ms(response_started_at),
-                "processing_mode": f"evidence_{doc_kind}",
-                "content_focus": focus,
                 "task_event": task_event,
                 "office_clarification_payload": {
+                    "orchestrator_task_id": task.task_id,
+                    "task_snapshot": orchestrator.snapshot_task(task.task_id),
                     "doc_kind": doc_kind,
                     "topic": topic,
                     "focus": focus,
@@ -1214,10 +1887,14 @@ class ConversationAgent:
         pending_message: Message,
         response_started_at: float,
     ) -> Message:
+        payload = pending_message.metadata.get("office_task_payload") or {}
+        task_id = str(payload.get("orchestrator_task_id", ""))
+        orchestrator = self._resolve_document_orchestrator(task_id, payload.get("task_snapshot"))
         return self._office_task_runner().complete_pending_office_task(
             session,
             pending_message,
             response_started_at,
+            orchestrator=orchestrator,
         )
 
     def reject_pending_office_task(
@@ -1225,9 +1902,13 @@ class ConversationAgent:
         pending_message: Message,
         response_started_at: float,
     ) -> Message:
+        payload = pending_message.metadata.get("office_task_payload") or {}
+        task_id = str(payload.get("orchestrator_task_id", ""))
+        orchestrator = self._resolve_document_orchestrator(task_id, payload.get("task_snapshot"))
         return self._office_task_runner().reject_pending_office_task(
             pending_message,
             response_started_at,
+            orchestrator=orchestrator,
         )
 
     def resume_pending_office_clarification(
@@ -1250,8 +1931,15 @@ class ConversationAgent:
             **kwargs,
         )
 
-    def stream_complete_pending_office_task(self, *args, **kwargs):
-        yield from self._office_task_runner().stream_complete_pending_office_task(*args, **kwargs)
+    def stream_complete_pending_office_task(self, session, pending_message, response_started_at):
+        payload = pending_message.metadata.get("office_task_payload") or {}
+        task_id = str(payload.get("orchestrator_task_id", ""))
+        yield from self._office_task_runner().stream_complete_pending_office_task(
+            session,
+            pending_message,
+            response_started_at,
+            orchestrator=self._resolve_document_orchestrator(task_id, payload.get("task_snapshot")),
+        )
 
     # ──────────────────────────────────────────────────────────────
     # 五阶段文档处理流程
@@ -1327,7 +2015,10 @@ class ConversationAgent:
 
     def _execute_document_creation(self, intent: dict, content_plan: dict) -> dict:
         """阶段 4: 执行"""
-        from packages.agent_core.tools.builtin import create_presentation_from_outline, render_document_template
+        from packages.agent_core.tools.builtin import (
+            create_presentation_from_outline,
+            render_document_template,
+        )
 
         doc_kind = intent["doc_kind"]
 
@@ -1369,9 +2060,7 @@ class ConversationAgent:
     ) -> dict:
         output_format = "pptx" if doc_kind == "ppt" else "docx"
         payload_title = str(
-            (compose_payload or {}).get("title")
-            or (compose_payload or {}).get("topic")
-            or topic
+            (compose_payload or {}).get("title") or (compose_payload or {}).get("topic") or topic
         )
         target_path = file_path or str((compose_payload or {}).get("file_path") or "")
         return {
@@ -1413,9 +2102,6 @@ class ConversationAgent:
             "blocking": True,
             "options": ["approve", "reject"],
         }
-
-    def _build_office_progress_event(self, *args, **kwargs) -> dict:
-        return self._office_task_runner().build_progress_event(*args, **kwargs)
 
     def _format_stage_duration(self, ms: int) -> str:
         if ms >= 1000:
@@ -1486,8 +2172,17 @@ class ConversationAgent:
         user_input: str,
         doc_kind: str,
         focus: str,
+        document_intent: dict | None = None,
+        semantic_plan: dict | None = None,
     ) -> list[dict]:
-        queries = self._build_fallback_office_queries(topic, user_input, focus)
+        queries = list((semantic_plan or {}).get("queries") or [])
+        if not queries:
+            queries = self._build_fallback_office_queries(
+                topic,
+                user_input,
+                focus,
+                document_intent,
+            )
         packets = []
         tool_func = get_tool_func("web_search")
         for item in queries:
@@ -1497,6 +2192,7 @@ class ConversationAgent:
                     "angle": item["angle"],
                     "query": item["query"],
                     "results": result.get("results") or [],
+                    "error": result.get("error"),
                 }
             )
         return packets
@@ -1506,7 +2202,24 @@ class ConversationAgent:
         topic: str,
         user_input: str,
         focus: str,
+        document_intent: dict | None = None,
     ) -> list[dict]:
+        is_technical_tutorial = (document_intent or {}).get(
+            "request_kind"
+        ) == "technical_tutorial" or self._is_tutorial_request(topic, user_input)
+        if is_technical_tutorial:
+            if "halcon" in topic.lower():
+                return [
+                    {"angle": "官方入门", "query": f"{topic} 官方文档 快速入门 教程"},
+                    {"angle": "核心操作", "query": f"{topic} HDevelop 图像读取 预处理 分割 教程"},
+                    {"angle": "练习案例", "query": f"{topic} 测量 匹配 示例 项目 官方"},
+                ]
+            return [
+                {"angle": "技术分类", "query": f"{topic} 技术分类 检测方法 原理"},
+                {"angle": "标准资料", "query": f"{topic} 国家标准 行业标准 技术规范"},
+                {"angle": "工程应用", "query": f"{topic} 机器视觉 无损检测 工程应用"},
+            ]
+
         queries = [
             {"angle": "行业影响", "query": f"{topic} 行业影响 数据 趋势 2025"},
             {"angle": "应用案例", "query": f"{topic} 医疗 金融 制造 教育 零售 应用案例"},
@@ -1527,8 +2240,290 @@ class ConversationAgent:
         source_packets: list[dict],
         output_format: str,
         focus: str,
+        document_intent: dict | None = None,
+        semantic_plan: dict | None = None,
+        user_input: str = "",
     ) -> dict:
-        return self._build_fallback_office_structure(topic, source_packets, output_format, focus)
+        if output_format == "pptx":
+            composed = self._compose_source_backed_ppt_with_llm(
+                topic=topic,
+                source_packets=source_packets,
+                semantic_plan=semantic_plan,
+                user_input=user_input,
+            )
+            if composed is not None:
+                return composed
+        return self._build_fallback_office_structure(
+            topic,
+            source_packets,
+            output_format,
+            focus,
+            document_intent,
+            semantic_plan,
+            user_input,
+        )
+
+    def _compose_source_backed_ppt_with_llm(
+        self,
+        *,
+        topic: str,
+        source_packets: list[dict],
+        semantic_plan: dict | None,
+        user_input: str,
+    ) -> dict | None:
+        """Turn retrieved evidence into a deck, instead of repeating raw snippets.
+
+        The model is deliberately a bounded composition role: it receives only
+        source packets, returns JSON, and cannot search or add outside facts.
+        A deterministic fallback remains for deployments without an LLM.
+        """
+        client = getattr(self, "client", None)
+        model = getattr(self, "model", None)
+        if client is None or not model:
+            return None
+
+        evidence: list[dict[str, str]] = []
+        for record in self._collect_presentation_evidence_records(source_packets, topic=topic):
+            evidence.append(record)
+        if len(evidence) < 5:
+            return None
+
+        requested = re.search(r"(?<!第)(\d{1,2})\s*页", user_input or "")
+        content_pages = min(14, max(5, int(requested.group(1)) - 1)) if requested else 8
+        sections = [
+            str(item.get("title") or "") for item in (semantic_plan or {}).get("sections", [])
+        ]
+        sources = json.dumps(evidence[:14], ensure_ascii=False)
+        prompt = (
+            "你是投资研究PPT内容编辑。只依据下面的已检索来源写中文 JSON，不得补充来源中没有的"
+            "事实、数字、日期或投资建议。不要复述网页导航、免责声明或原始长段落。\n"
+            f"主题：{topic}\n受众与要求：{user_input}\n"
+            f"目标：{content_pages} 页内容页（封面由系统另加）。\n"
+            f"建议章节：{sections}\n"
+            "输出严格为 JSON 对象：{title, subtitle, slides}。slides 必须恰好为目标页数；每页含"
+            "title、key_message、body、items、layout、source、speaker_notes、chart。"
+            "body 为 100-220 个中文字符"
+            "的完整分析；items 为 3-4 条，每条写‘事实/数据 + 对投资者的含义’，不能是空泛口号；"
+            "layout 只能是 statement、kpi、comparison、timeline、matrix、system、closing；"
+            "每页 source"
+            "写‘来源：S1、S2’形式。至少两页带 metrics（数组，value 与 label），但只有来源明确给出"
+            "数值时才能填。若来源有两组可比数值，至少一页 chart，包含 title、series_name、"
+            "categories（2-8项字符串）和 values（等长数字数组）。不要写‘资料不足’、"
+            "‘聚焦可量化价值’或‘需补充资料’。\n"
+            f"来源：{sources}"
+        )
+        try:
+            # Deck composition is an optional enhancement: do not let a slow
+            # long-form model response hold the document task hostage.  The
+            # source-backed fallback below is deliberately complete enough to
+            # deliver an A-share deck without this model pass.
+            request_client = (
+                client.with_options(timeout=30, max_retries=0)
+                if hasattr(client, "with_options")
+                else client
+            )
+            response = request_client.chat.completions.create(
+                model=model,
+                messages=[{"role": "system", "content": prompt}],
+                max_tokens=4000,
+                **self._completion_options(temperature=0.15),
+            )
+            raw = str(response.choices[0].message.content or "").strip()
+            raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE)
+            if not raw.startswith("{"):
+                start, end = raw.find("{"), raw.rfind("}")
+                if start >= 0 and end > start:
+                    raw = raw[start : end + 1]
+            candidate = json.loads(raw)
+        except Exception:
+            return None
+
+        raw_slides = candidate.get("slides") if isinstance(candidate, dict) else None
+        if not isinstance(raw_slides, list) or len(raw_slides) != content_pages:
+            return None
+        slides = [
+            self._normalize_composed_ppt_slide(item, evidence, index)
+            for index, item in enumerate(raw_slides)
+            if isinstance(item, dict)
+        ]
+        if len(slides) != content_pages:
+            return None
+        if not all(
+            isinstance(item, dict) and self._is_substantive_ppt_slide(item) for item in slides
+        ):
+            return None
+        return {
+            "title": str(candidate.get("title") or topic),
+            "subtitle": str(candidate.get("subtitle") or "基于公开资料整理"),
+            "slides": slides,
+        }
+
+    def _normalize_composed_ppt_slide(
+        self,
+        slide: dict,
+        evidence: list[dict[str, str]],
+        index: int,
+    ) -> dict:
+        """Repair harmless JSON omissions without adding facts to a model draft."""
+        normalized = dict(slide)
+        body = str(normalized.get("body") or "").strip()
+        items = normalized.get("items")
+        if not isinstance(items, list) or len(items) < 3:
+            items = self._source_sentences(body)[:3]
+        normalized["items"] = items
+        metrics = normalized.get("metrics")
+        if not isinstance(metrics, list):
+            metrics = []
+        normalized["metrics"] = metrics
+        is_kpi = str(normalized.get("layout") or "").lower() == "kpi"
+        if is_kpi and not self._has_supported_kpi_metrics(metrics):
+            normalized["layout"] = "three_forces"
+        if len(str(normalized.get("key_message") or "").strip()) < 12:
+            normalized["key_message"] = self._source_sentences(body)[0] if body else ""
+        source = str(normalized.get("source") or "").strip()
+        if not source.startswith("来源：S"):
+            source = f"来源：{evidence[index % len(evidence)]['id']}"
+        normalized["source"] = source
+        return normalized
+
+    @staticmethod
+    def _has_supported_kpi_metrics(metrics: object) -> bool:
+        """KPI cards require at least two labelled, sourced values."""
+        if not isinstance(metrics, list) or len(metrics) < 2:
+            return False
+        return all(
+            isinstance(item, dict)
+            and str(item.get("value") or "").strip()
+            and str(item.get("label") or "").strip()
+            for item in metrics[:3]
+        )
+
+    def _collect_presentation_evidence_records(
+        self,
+        source_packets: list[dict],
+        *,
+        topic: str = "",
+    ) -> list[dict[str, str]]:
+        records: list[dict[str, str]] = []
+        seen_urls: set[str] = set()
+        seen_snippets: list[str] = []
+        for packet in source_packets:
+            for result in packet.get("results") or []:
+                snippet = self._sanitize_source_snippet(
+                    " ".join(str(result.get(key) or "") for key in ("title", "snippet"))
+                )
+                url = str(result.get("url") or "").strip()
+                if not self._is_usable_presentation_evidence(snippet, url):
+                    continue
+                if self._is_a_share_market_topic(topic) and not self._is_a_share_market_evidence(
+                    snippet
+                ):
+                    continue
+                canonical_url = self._canonical_evidence_url(url)
+                if (canonical_url and canonical_url in seen_urls) or any(
+                    self._evidence_text_similarity(snippet, previous) >= 0.995
+                    for previous in seen_snippets
+                ):
+                    continue
+                if canonical_url:
+                    seen_urls.add(canonical_url)
+                seen_snippets.append(snippet)
+                records.append(
+                    {
+                        "id": f"S{len(records) + 1}",
+                        "title": self._sanitize_source_snippet(str(result.get("title") or ""))[:80],
+                        "url": url[:180],
+                        "snippet": snippet[:900],
+                    }
+                )
+        # When composition falls back to deterministic assembly, leading with
+        # records that contain labelled market facts makes the opening pages
+        # evidence-led instead of reflecting search-engine result order.
+        if self._is_a_share_market_topic(topic):
+            records.sort(key=self._a_share_evidence_score, reverse=True)
+        return records
+
+    @staticmethod
+    def _canonical_evidence_url(url: str) -> str:
+        parsed = urlparse(url.strip())
+        return urlunparse(
+            (parsed.scheme.lower(), parsed.netloc.lower(), parsed.path.rstrip("/"), "", "", "")
+        )
+
+    @staticmethod
+    def _evidence_text_similarity(left: str, right: str) -> float:
+        """Jaccard similarity over CJK/Latin bigrams, suitable for duplicate snippets."""
+
+        def bigrams(text: str) -> set[str]:
+            normalized = re.sub(r"[^\w\u4e00-\u9fff]+", "", text.lower())
+            if len(normalized) < 2:
+                return {normalized} if normalized else set()
+            return {normalized[index : index + 2] for index in range(len(normalized) - 1)}
+
+        left_bigrams, right_bigrams = bigrams(left), bigrams(right)
+        if not left_bigrams or not right_bigrams:
+            return 0.0
+        return len(left_bigrams & right_bigrams) / len(left_bigrams | right_bigrams)
+
+    @staticmethod
+    def _is_a_share_market_topic(topic: str) -> bool:
+        normalized = re.sub(r"\s+", "", topic or "").lower()
+        return "a股" in normalized or "沪深股市" in normalized
+
+    @staticmethod
+    def _is_a_share_market_evidence(snippet: str) -> bool:
+        """Keep a market deck anchored to mainland-China market evidence.
+
+        Generic world-exchange tables commonly include words such as ``市值``
+        and ``上市公司``.  Those terms alone are not enough to support an A-share
+        claim, so require a direct mainland-market or regulator signal.
+        """
+        normalized = re.sub(r"\s+", "", snippet or "").lower()
+        signals = (
+            "a股",
+            "沪深",
+            "上证",
+            "深证",
+            "上交所",
+            "深交所",
+            "证监会",
+            "北向资金",
+            "两融",
+            "沪深港通",
+            "新国九条",
+            "中国资本市场",
+        )
+        return any(signal in normalized for signal in signals)
+
+    def _a_share_evidence_score(self, record: dict[str, str]) -> int:
+        snippet = str(record.get("snippet") or "")
+        metrics = self._extract_metrics_from_evidence(snippet)
+        signals = ("a股", "沪深", "上证", "深证", "证监会", "北向", "两融", "分红", "回购")
+        return len(metrics) * 10 + sum(signal in snippet.lower() for signal in signals)
+
+    def _is_usable_presentation_evidence(self, snippet: str, url: str) -> bool:
+        if len(snippet) < 80 or self._is_low_signal_source_sentence(snippet):
+            return False
+        if self._contains_scraped_noise(snippet) or self._is_low_signal_source_url(url):
+            return False
+        rejected_markers = ("市场分析 ##", "财经头条", "新浪财经")
+        return not any(marker in snippet.lower() for marker in rejected_markers)
+
+    @staticmethod
+    def _is_substantive_ppt_slide(slide: dict) -> bool:
+        body = str(slide.get("body") or "").strip()
+        items = slide.get("items")
+        key_message = str(slide.get("key_message") or "").strip()
+        source = str(slide.get("source") or "").strip()
+        prohibited = ("资料不足", "聚焦可量化价值", "关键指标")
+        return (
+            len(body) >= 80
+            and len(key_message) >= 12
+            and isinstance(items, list)
+            and len(items) >= 3
+            and source.startswith("来源：S")
+            and not any(marker in f"{body}{key_message}" for marker in prohibited)
+        )
 
     def _build_fallback_office_structure(
         self,
@@ -1536,99 +2531,332 @@ class ConversationAgent:
         source_packets: list[dict],
         output_format: str,
         focus: str,
+        document_intent: dict | None = None,
+        semantic_plan: dict | None = None,
+        user_input: str = "",
     ) -> dict:
-        evidence = self._collect_evidence_points(source_packets)
+        evidence = self._collect_evidence_points(source_packets, topic=topic)
         if output_format == "pptx":
-            return self._structure_for_pptx(topic, evidence)
-        return self._structure_for_docx(topic, evidence)
+            if self._is_a_share_market_topic(topic):
+                market_structure = self._build_source_backed_market_ppt(
+                    topic,
+                    source_packets,
+                    semantic_plan,
+                    user_input,
+                )
+                if market_structure is not None:
+                    return market_structure
+                # A generic slide template can make a single A-share search hit
+                # look like a complete market study.  Leave the deck empty so
+                # the existing plan-quality gate requests more evidence instead.
+                return {"title": topic, "subtitle": "待补充可核验资料", "slides": []}
+            if self._is_tutorial_request(topic):
+                structure = self._structure_for_tutorial_pptx(topic, evidence)
+            else:
+                structure = self._structure_for_pptx(topic, evidence)
+            return self._apply_semantic_section_plan(structure, evidence, "slides", semantic_plan)
+        if (document_intent or {}).get("request_kind") == "technical_tutorial":
+            structure = self._structure_for_technical_docx(topic, evidence)
+        else:
+            structure = self._structure_for_docx(topic, evidence)
+        return self._apply_semantic_section_plan(structure, evidence, "sections", semantic_plan)
+
+    def _build_source_backed_market_ppt(
+        self,
+        topic: str,
+        source_packets: list[dict],
+        semantic_plan: dict | None,
+        user_input: str,
+    ) -> dict | None:
+        """A safe no-model fallback for A-share research decks.
+
+        It deliberately uses source sentences rather than generic filler.  The
+        model composition path above is richer, but a temporary model failure
+        must never downgrade the user to a deck of scraped fragments.
+        """
+        normalized_topic = re.sub(r"\s+", "", topic or "").lower()
+        if "a股" not in normalized_topic and "沪深股市" not in normalized_topic:
+            return None
+        records = [
+            record
+            for record in self._collect_presentation_evidence_records(source_packets, topic=topic)
+            if len(self._source_sentences(record["snippet"])) >= 2
+        ]
+        if len(records) < 5:
+            return None
+        titles = [
+            "市场表现与交易活跃度",
+            "资金面与机构化进程",
+            "估值与风险偏好",
+            "政策与监管框架",
+            "上市公司质量与回报",
+            "行业结构与增长线索",
+            "融资与并购重组",
+            "跨境开放与资金配置",
+            "宏观变量与情景跟踪",
+            "风险提示与监测指标",
+            "投资者观察清单",
+        ]
+        planned_titles = [
+            str(item.get("title") or "") for item in (semantic_plan or {}).get("sections", [])
+        ]
+        for index, title in enumerate(planned_titles):
+            if title:
+                titles[index] = title
+        layouts = ["statement", "kpi", "comparison", "timeline", "matrix", "system"]
+        requested = re.search(r"(?<!第)(\d{1,2})\s*页", user_input or "")
+        content_pages = min(14, max(5, int(requested.group(1)) - 1)) if requested else 8
+        # A fallback must not stretch a thin evidence set by cycling the same
+        # snippets across pages. The quality gate will request more sources.
+        if len(records) < content_pages:
+            return None
+        slides = []
+        for index, title in enumerate(titles[:content_pages]):
+            primary = records[index % len(records)]
+            secondary = records[(index + 1) % len(records)]
+            sentences = self._source_sentences(primary["snippet"])
+            secondary_sentences = self._source_sentences(secondary["snippet"])
+            selected = (sentences + secondary_sentences)[:4]
+            body = "。".join(selected[:3]).strip("。") + "。"
+            if len(body) < 100 and len(selected) > 3:
+                body += selected[3].strip("。") + "。"
+            items = [sentence.strip("。") for sentence in selected[:3]]
+            if len(items) < 3 or len(body) < 100:
+                return None
+            metrics = self._extract_metrics_from_evidence(body) if index in (0, 1, 4) else []
+            layout = layouts[index % len(layouts)]
+            # A KPI page is only meaningful when the research actually supplied
+            # comparable, sourced values. Never render the template's default
+            # "关键指标" cards as a substitute for missing data.
+            if layout == "kpi" and not self._has_supported_kpi_metrics(metrics):
+                layout = "three_forces"
+            elif layout != "kpi" and self._has_supported_kpi_metrics(metrics):
+                layout = "kpi"
+            source = (
+                f"来源：{primary['id']}《{primary['title']}》；"
+                f"{secondary['id']}《{secondary['title']}》"
+            )
+            slides.append(
+                {
+                    "title": title,
+                    "key_message": items[0],
+                    "body": body,
+                    "items": items,
+                    "layout": layout,
+                    "metrics": metrics,
+                    "source": source,
+                    "speaker_notes": body,
+                }
+            )
+        return {"title": topic, "subtitle": "基于公开资料整理", "slides": slides}
+
+    @staticmethod
+    def _source_sentences(text: str) -> list[str]:
+        parts = [
+            part.strip(" ，。；;：:") for part in re.split(r"[。；;]\s*", text) if part.strip()
+        ]
+        return [part for part in parts if len(part) >= 24][:5]
+
+    @staticmethod
+    def _apply_semantic_section_plan(
+        structure: dict,
+        evidence: list[str],
+        item_key: str,
+        semantic_plan: dict | None,
+    ) -> dict:
+        """Use LLM-planned headings while keeping every body deterministic and evidenced."""
+        planned_sections = list((semantic_plan or {}).get("sections") or [])
+        items = list(structure.get(item_key) or [])
+        if not planned_sections or not items or not evidence:
+            return structure
+        for index, item in enumerate(items):
+            if index >= len(planned_sections):
+                break
+            planned = planned_sections[index]
+            title = str(planned.get("title") or "").strip()
+            if title:
+                item["title"] = title
+                item["body"] = evidence[index % len(evidence)]
+        structure[item_key] = items
+        return structure
+
+    def _structure_for_technical_docx(self, topic: str, evidence: list[str]) -> dict:
+        """Build a technical explainer with evidence-grounded, non-market sections."""
+        from datetime import date
+
+        section_titles = [
+            "主题范围与检测对象",
+            "常见缺陷类型与表征",
+            "检测方法与适用条件",
+            "方法选型与实施要点",
+            "结论与核验边界",
+        ]
+        sections = [
+            {"title": title, "body": evidence[index]}
+            for index, title in enumerate(section_titles)
+            if index < len(evidence)
+        ]
+        summary = evidence[0] if evidence else "资料不足：未检索到可核验的技术资料。"
+        findings = [f"{index + 1}. {item[:120]}" for index, item in enumerate(evidence[:5])]
+        return {
+            "title": topic,
+            "subtitle": "基于公开技术资料整理",
+            "summary": summary,
+            "key_findings": "\n".join(findings) or "资料不足：尚无可复核证据。",
+            "next_steps": "核验产品材料、缺陷定义与检测阈值后，再用于具体工程选型。",
+            "date": date.today().isoformat(),
+            "prepared_for": "内部参考",
+            "sections": sections,
+        }
+
+    @staticmethod
+    def _is_tutorial_request(topic: str, user_input: str = "") -> bool:
+        text = f"{topic} {user_input}".lower()
+        return any(marker in text for marker in _TUTORIAL_REQUEST_MARKERS)
+
+    def _structure_for_tutorial_pptx(self, topic: str, evidence: list[str]) -> dict:
+        """Build a technical learning deck only from tutorial-specific evidence."""
+        if len(evidence) < 4:
+            return {
+                "title": topic,
+                "subtitle": "待补充官方技术资料",
+                "slides": [
+                    {
+                        "title": f"{topic}资料缺口",
+                        "body": "资料不足：未收集到足够的技术教程证据，暂不生成入门教学内容。",
+                        "layout": "statement",
+                    },
+                    {
+                        "title": "下一步",
+                        "body": "请补充官方文档、产品手册或可公开访问的技术教程链接后重新生成。",
+                        "layout": "closing",
+                    },
+                ],
+            }
+
+        titles = [
+            f"{topic}学习目标",
+            "开发环境与核心对象",
+            "图像读取与预处理",
+            "分割、测量与匹配",
+            "练习路径与下一步",
+        ]
+        layouts = ["statement", "system", "timeline", "matrix", "closing"]
+        slides = []
+        for index, title in enumerate(titles):
+            slides.append(
+                {
+                    "title": title,
+                    "body": evidence[index],
+                    "layout": layouts[index],
+                    "key_message": "本页内容基于已检索到的技术资料整理。",
+                }
+            )
+        return {"title": topic, "subtitle": "基于技术资料整理", "slides": slides}
 
     def _structure_for_pptx(self, topic: str, evidence: list[str]) -> dict:
         """为 PPT 结构化内容"""
         slides = []
 
         # 分类证据
-        data_evidence = [e for e in evidence if any(kw in e for kw in ["%", "万", "亿", "增长", "下降", "提升"])]
-        case_evidence = [e for e in evidence if any(kw in e for kw in ["案例", "例如", "比如", "具体"])]
-        mechanism_evidence = [e for e in evidence if any(kw in e for kw in ["机制", "原理", "流程", "方法", "策略", "步骤"])]
+        data_evidence = [
+            e for e in evidence if any(kw in e for kw in ["%", "万", "亿", "增长", "下降", "提升"])
+        ]
+        case_evidence = [
+            e for e in evidence if any(kw in e for kw in ["案例", "例如", "比如", "具体"])
+        ]
+        mechanism_evidence = [
+            e
+            for e in evidence
+            if any(kw in e for kw in ["机制", "原理", "流程", "方法", "策略", "步骤"])
+        ]
 
         # 第1页：概述
         overview_body = (
-            evidence[0]
-            if evidence
-            else "资料不足：未检索到可用于支撑该主题概述的公开证据。"
+            evidence[0] if evidence else "资料不足：未检索到可用于支撑该主题概述的公开证据。"
         )
-        slides.append({
-            "title": f"{topic}概述",
-            "body": overview_body,
-            "layout": "statement",
-            "key_message": f"{topic}正在从概念走向落地应用。",
-        })
+        slides.append(
+            {
+                "title": f"{topic}概述",
+                "body": overview_body,
+                "layout": "statement",
+                "key_message": "本页内容基于已检索到的资料整理。",
+            }
+        )
 
         # 第2页：关键数据（如果有数据证据）
         if data_evidence:
-            slides.append({
-                "title": f"{topic}关键数据",
-                "body": data_evidence[0],
-                "layout": "kpi",
-                "metrics": self._extract_metrics_from_evidence(data_evidence[0]),
-            })
+            slides.append(
+                {
+                    "title": f"{topic}关键数据",
+                    "body": data_evidence[0],
+                    "layout": "kpi",
+                    "metrics": self._extract_metrics_from_evidence(data_evidence[0]),
+                }
+            )
         else:
             # Do not manufacture KPI values when retrieval produced no data.
-            slides.append({
-                "title": f"{topic}数据缺口",
-                "body": (
-                    "资料不足：未检索到可复核的量化指标，"
-                    "需补充权威统计或用户提供的数据后再形成数据页。"
-                ),
-                "layout": "kpi",
-                "metrics": [],
-            })
+            slides.append(
+                {
+                    "title": f"{topic}数据缺口",
+                    "body": (
+                        "资料不足：未检索到可复核的量化指标，"
+                        "需补充权威统计或用户提供的数据后再形成数据页。"
+                    ),
+                    "layout": "kpi",
+                    "metrics": [],
+                }
+            )
 
         # 第3页：应用案例（如果有案例证据）
         if case_evidence:
-            slides.append({
-                "title": f"{topic}应用案例",
-                "body": case_evidence[0],
-                "layout": "section",
-            })
+            slides.append(
+                {
+                    "title": f"{topic}应用案例",
+                    "body": case_evidence[0],
+                    "layout": "section",
+                }
+            )
         else:
-            slides.append({
-                "title": f"{topic}应用场景",
-                "body": "资料不足：未检索到可核验的行业案例，暂不对具体应用场景作事实性判断。",
-                "layout": "section",
-            })
+            slides.append(
+                {
+                    "title": f"{topic}应用场景",
+                    "body": "资料不足：未检索到可核验的行业案例，暂不对具体应用场景作事实性判断。",
+                    "layout": "section",
+                }
+            )
 
         # 第4页：实施机制（如果有机制证据）
         if mechanism_evidence:
-            slides.append({
-                "title": f"{topic}实施机制",
-                "body": mechanism_evidence[0],
-                "layout": "system",
-            })
+            slides.append(
+                {
+                    "title": f"{topic}实施机制",
+                    "body": mechanism_evidence[0],
+                    "layout": "system",
+                }
+            )
         else:
-            slides.append({
-                "title": f"{topic}落地路径",
-                "body": "资料不足：未检索到可复核的实施方法或案例，需补充一手资料后形成落地路径。",
-                "layout": "system",
-            })
+            slides.append(
+                {
+                    "title": f"{topic}落地路径",
+                    "body": (
+                        "资料不足：未检索到可复核的实施方法或案例，需补充一手资料后形成落地路径。"
+                    ),
+                    "layout": "system",
+                }
+            )
 
-        # 第5页：挑战与机遇
-        challenge_body = (
-            evidence[-2]
-            if len(evidence) > 1
-            else "资料不足：当前证据不足以比较机会与风险，建议补充业务、合规和成本数据。"
+        # 第5页：只保留资料中实际出现的观察，避免凭空编造“机会/挑战”两栏。
+        observation_body = (
+            evidence[-2] if len(evidence) > 1 else "资料不足：当前证据不足以形成可交付的关键观察。"
         )
-        slides.append({
-            "title": f"{topic}的挑战与机遇",
-            "body": challenge_body,
-            "layout": "comparison",
-            "comparison": {
-                "left_label": "机遇",
-                "right_label": "挑战",
-                "left": ["效率提升", "成本降低", "体验改善"],
-                "right": ["数据质量", "隐私合规", "人才短缺"],
-            },
-        })
+        slides.append(
+            {
+                "title": f"{topic}关键观察",
+                "body": observation_body,
+                "layout": "section",
+            }
+        )
 
         # 第6页：结论
         conclusion_body = (
@@ -1636,12 +2864,14 @@ class ConversationAgent:
             if evidence
             else "结论待补充：请先提供或检索足够的可核验证据，再形成行动建议。"
         )
-        slides.append({
-            "title": "总结与展望",
-            "body": conclusion_body,
-            "layout": "closing",
-            "key_message": f"{topic}是未来发展的重要方向，值得持续关注和投入。",
-        })
+        slides.append(
+            {
+                "title": "总结与展望",
+                "body": conclusion_body,
+                "layout": "closing",
+                "key_message": "请依据资料范围和业务场景决定后续行动。",
+            }
+        )
 
         return {"title": topic, "subtitle": "基于公开资料整理", "slides": slides}
 
@@ -1652,41 +2882,55 @@ class ConversationAgent:
         sections = []
 
         # 分类证据
-        data_evidence = [e for e in evidence if any(kw in e for kw in ["%", "万", "亿", "增长", "下降", "提升"])]
-        case_evidence = [e for e in evidence if any(kw in e for kw in ["案例", "例如", "比如", "具体"])]
-        mechanism_evidence = [e for e in evidence if any(kw in e for kw in ["机制", "原理", "流程", "方法", "策略", "步骤"])]
+        data_evidence = [
+            e for e in evidence if any(kw in e for kw in ["%", "万", "亿", "增长", "下降", "提升"])
+        ]
+        case_evidence = [
+            e for e in evidence if any(kw in e for kw in ["案例", "例如", "比如", "具体"])
+        ]
+        mechanism_evidence = [
+            e
+            for e in evidence
+            if any(kw in e for kw in ["机制", "原理", "流程", "方法", "策略", "步骤"])
+        ]
 
         # 概述
         overview_body = (
-            evidence[0]
-            if evidence
-            else "资料不足：未检索到可用于支撑该主题概述的公开证据。"
+            evidence[0] if evidence else "资料不足：未检索到可用于支撑该主题概述的公开证据。"
         )
-        sections.append({
-            "title": "概述",
-            "body": overview_body,
-        })
+        sections.append(
+            {
+                "title": "概述",
+                "body": overview_body,
+            }
+        )
 
         # 关键数据
         if data_evidence:
-            sections.append({
-                "title": "关键数据",
-                "body": "\n\n".join(data_evidence[:3]),
-            })
+            sections.append(
+                {
+                    "title": "关键数据",
+                    "body": "\n\n".join(data_evidence[:3]),
+                }
+            )
 
         # 应用案例
         if case_evidence:
-            sections.append({
-                "title": "应用案例",
-                "body": "\n\n".join(case_evidence[:3]),
-            })
+            sections.append(
+                {
+                    "title": "应用案例",
+                    "body": "\n\n".join(case_evidence[:3]),
+                }
+            )
 
         # 实施机制
         if mechanism_evidence:
-            sections.append({
-                "title": "实施机制",
-                "body": "\n\n".join(mechanism_evidence[:2]),
-            })
+            sections.append(
+                {
+                    "title": "实施机制",
+                    "body": "\n\n".join(mechanism_evidence[:2]),
+                }
+            )
 
         # 总结
         conclusion_body = (
@@ -1694,17 +2938,19 @@ class ConversationAgent:
             if evidence
             else "结论待补充：请先提供或检索足够的可核验证据，再形成行动建议。"
         )
-        sections.append({
-            "title": "总结",
-            "body": conclusion_body,
-        })
+        sections.append(
+            {
+                "title": "总结",
+                "body": conclusion_body,
+            }
+        )
 
         # 生成关键发现（从证据中提取要点）
         key_findings = []
         for i, e in enumerate(evidence[:5]):
             # 提取每段证据的核心要点
             if len(e) > 20:
-                key_findings.append(f"{i+1}. {e[:100]}...")
+                key_findings.append(f"{i + 1}. {e[:100]}...")
         if not key_findings:
             key_findings = ["资料不足：尚无可复核证据，暂不输出关键发现。"]
 
@@ -1727,41 +2973,216 @@ class ConversationAgent:
 
     def _extract_metrics_from_evidence(self, evidence: str) -> list[dict]:
         """从证据中提取指标"""
+        if self._contains_scraped_noise(evidence):
+            return []
         metrics = []
         # 提取百分比
         import re
-        percent_matches = re.findall(r'(\d+(?:\.\d+)?)\s*%', evidence)
+
+        percent_matches = list(re.finditer(r"(\d+(?:\.\d+)?)\s*%", evidence))
+        metric_labels = (
+            "增长率",
+            "增长",
+            "下降",
+            "提升",
+            "占比",
+            "渗透率",
+            "准确率",
+            "效率",
+            "节省",
+        )
         for match in percent_matches[:3]:
-            metrics.append({
-                "value": f"{match}%",
-                "label": "增长率",
-                "detail": "根据公开资料",
-            })
+            context = evidence[max(0, match.start() - 24) : match.end() + 12]
+            label = next((item for item in metric_labels if item in context), None)
+            if label is None:
+                continue
+            metrics.append(
+                {
+                    "value": f"{match.group(1)}%",
+                    "label": label,
+                    "detail": "根据公开资料",
+                }
+            )
 
         # 提取大数字
-        large_matches = re.findall(r'(\d+(?:\.\d+)?)\s*(万|亿)', evidence)
+        large_matches = list(re.finditer(r"(\d+(?:\.\d+)?)\s*((?:万|亿)(?:亿元|元)?)", evidence))
+        market_metric_labels = (
+            "成交额",
+            "总市值",
+            "市值",
+            "分红",
+            "回购",
+            "融资",
+            "营收",
+            "净利润",
+            "IPO",
+            "ETF",
+            "上市公司",
+        )
         for match in large_matches[:2]:
-            metrics.append({
-                "value": f"{match[0]}{match[1]}",
-                "label": "规模",
-                "detail": "根据公开资料",
-            })
+            context = evidence[max(0, match.start() - 24) : match.start()]
+            labels_in_context = [item for item in market_metric_labels if item in context]
+            label = (
+                max(
+                    labels_in_context,
+                    key=lambda item: (context.rfind(item) + len(item), len(item)),
+                )
+                if labels_in_context
+                else None
+            )
+            if label is None:
+                continue
+            metrics.append(
+                {
+                    "value": f"{match.group(1)}{match.group(2)}",
+                    "label": label,
+                    "detail": "根据公开资料",
+                }
+            )
 
         return metrics
 
-    def _collect_evidence_points(self, source_packets: list[dict]) -> list[str]:
+    def _collect_evidence_points(
+        self,
+        source_packets: list[dict],
+        *,
+        topic: str = "",
+    ) -> list[str]:
         points = []
         for packet in source_packets:
             for result in packet.get("results") or []:
                 snippet = self._sanitize_source_snippet(
                     " ".join(
-                        str(result.get(key) or "")
-                        for key in ("title", "snippet", "raw_content")
+                        str(result.get(key) or "") for key in ("title", "snippet", "raw_content")
                     )
                 )
-                if snippet and not self._is_low_signal_source_sentence(snippet):
+                if (
+                    snippet
+                    and not self._is_low_signal_source_sentence(snippet)
+                    and not self._contains_scraped_noise(snippet)
+                    and self._is_topic_relevant_evidence(snippet, topic)
+                ):
                     points.append(snippet[:180])
         return points[:12]
+
+    @staticmethod
+    def _contains_scraped_noise(text: str) -> bool:
+        return bool(
+            _SCRAPED_NOISE_PATTERN.search(text or "")
+            or re.search(
+                r"%u[0-9a-f]{4}|#u[0-9a-f]{4}|page\s+\d+\s*-\s*demo|"
+                r"automated malware analysis|joe sandbox",
+                text or "",
+                flags=re.IGNORECASE,
+            )
+        )
+
+    @staticmethod
+    def _is_topic_relevant_evidence(text: str, topic: str) -> bool:
+        """Reject cross-topic search hits when the subject has a stable Latin name."""
+        if ConversationAgent._is_a_share_market_topic(topic):
+            return ConversationAgent._is_a_share_market_evidence(text)
+        subject_tokens = re.findall(r"[a-zA-Z][a-zA-Z0-9_-]{2,}", topic or "")
+        if not subject_tokens:
+            return True
+        lowered = (text or "").lower()
+        return any(token.lower() in lowered for token in subject_tokens)
+
+    def _validate_ppt_plan(
+        self,
+        *,
+        topic: str,
+        user_input: str,
+        slides: list[dict],
+        source_packets: list[dict],
+    ) -> list[str]:
+        issues: list[str] = []
+        evidence_count = len(self._collect_evidence_points(source_packets, topic=topic))
+        qualitative_deck_confirmed = self._is_qualitative_deck_confirmed(user_input)
+        minimum_evidence = 1 if qualitative_deck_confirmed else 3
+        if evidence_count < minimum_evidence:
+            issues.append(f"可用资料少于 {minimum_evidence} 条")
+        if len(slides) < 5:
+            issues.append("内容页少于 5 页")
+        for index, slide in enumerate(slides, start=1):
+            body = str(slide.get("body") or "").strip()
+            layout = str(slide.get("layout") or "").strip().lower()
+            metrics = slide.get("metrics")
+            if len(body) < 60:
+                issues.append(f"第 {index} 页：正文少于 60 字符")
+            if layout == "kpi" and not self._has_supported_kpi_metrics(metrics):
+                issues.append(f"第 {index} 页：KPI 版式缺少至少两项可核验指标")
+            for issue in validate_slide_content(slide):
+                # Source-backed research slides may describe a metric's scope or
+                # statistical method without repeating a narrow set of keywords.
+                # Evidence availability is checked at deck level; do not turn this
+                # lexical heuristic into a false user-facing ambiguity.
+                if (evidence_count >= 3 or qualitative_deck_confirmed) and issue.startswith(
+                    "有效信息不足"
+                ):
+                    continue
+                issues.append(f"第 {index} 页：{issue}")
+            rendered_text = " ".join(
+                str(slide.get(field) or "") for field in ("title", "body", "key_message")
+            )
+            if any(marker in rendered_text for marker in ("市场分析 ##", "财经头条", "新浪财经")):
+                issues.append(f"第 {index} 页：包含网页抓取噪声")
+            if "资料不足" in rendered_text:
+                issues.append(f"第 {index} 页：不应把资料缺口当作交付内容")
+            for previous_index, previous in enumerate(slides[: index - 1], start=1):
+                previous_text = " ".join(
+                    str(previous.get(field) or "") for field in ("body", "key_message")
+                )
+                current_text = " ".join(
+                    str(slide.get(field) or "") for field in ("body", "key_message")
+                )
+                current_normalized = re.sub(r"[^\w\u4e00-\u9fff]+", "", current_text)
+                previous_normalized = re.sub(r"[^\w\u4e00-\u9fff]+", "", previous_text)
+                if current_normalized and current_normalized == previous_normalized:
+                    issues.append(f"第 {index} 页：与第 {previous_index} 页内容重复")
+                    break
+        if self._is_tutorial_request(topic, user_input) and any(
+            "行业影响" in str(slide) or "挑战与机遇" in str(slide) for slide in slides
+        ):
+            issues.append("技术教程不应使用行业影响报告结构")
+        return issues
+
+    @staticmethod
+    def _is_qualitative_deck_confirmed(user_input: str) -> bool:
+        """Recognize the explicit quality-gate choice for a non-quantitative deck."""
+        normalized = re.sub(r"\s+", "", user_input or "")
+        return "确认先制作不依赖量化数据的说明版" in normalized
+
+    def _validate_docx_plan(
+        self,
+        *,
+        topic: str,
+        structure: dict,
+        source_packets: list[dict],
+    ) -> list[str]:
+        """Reject a Word plan when it cannot support a factual report safely."""
+        issues: list[str] = []
+        evidence = self._collect_evidence_points(source_packets, topic=topic)
+        if len(evidence) < 3:
+            issues.append("可用资料少于 3 条")
+        sections = list(structure.get("sections") or [])
+        if len(sections) < 4:
+            issues.append("章节数量少于 4 节")
+        if re.match(r"^是[“\"']", topic):
+            issues.append("主题包含未清理的连接词")
+        total_body_length = 0
+        for section in sections:
+            body = str(section.get("body") or "")
+            total_body_length += len(body.strip())
+            if not body:
+                issues.append(f"“{section.get('title') or '未命名章节'}”缺少正文")
+            elif len(body.strip()) < 120:
+                issues.append(f"“{section.get('title') or '未命名章节'}”正文少于 120 字符")
+            elif self._contains_scraped_noise(body) or self._is_low_signal_source_sentence(body):
+                issues.append(f"“{section.get('title') or '未命名章节'}”包含无效网页内容")
+        if total_body_length < 700:
+            issues.append("报告总正文少于 700 字符")
+        return issues
 
     def _normalize_ppt_sections(
         self,
@@ -1782,14 +3203,67 @@ class ConversationAgent:
                 {
                     **section,
                     "title": str(
-                        section.get("title")
-                        or section.get("heading")
-                        or f"第 {index + 1} 页"
+                        section.get("title") or section.get("heading") or f"第 {index + 1} 页"
                     ),
                     "body": body,
                 }
             )
+            if str(
+                normalized[-1].get("layout") or ""
+            ).lower() == "kpi" and not self._has_supported_kpi_metrics(
+                normalized[-1].get("metrics")
+            ):
+                normalized[-1]["layout"] = "three_forces"
         return normalized
+
+    def _ensure_requested_ppt_length(
+        self,
+        topic: str,
+        slides: list[dict],
+        user_input: str,
+        source_packets: list[dict],
+    ) -> list[dict]:
+        """Honor an explicit total-page request without inventing unsupported facts.
+
+        The presentation tool adds one cover page, so a request for 12 pages
+        requires 11 content slides. Extra slides reuse only retrieved evidence and
+        make their analytical angle explicit.
+        """
+        match = re.search(r"(?<!第)(\d{1,2})\s*页", user_input or "")
+        if not match:
+            return slides
+        total_pages = int(match.group(1))
+        target_content_pages = min(14, max(3, total_pages - 1))
+        if len(slides) >= target_content_pages:
+            return slides
+        evidence = self._collect_evidence_points(source_packets, topic=topic)
+        if not evidence:
+            return slides
+        angles = [
+            "研究范围与数据口径",
+            "指数与估值表现",
+            "宏观环境与政策变量",
+            "流动性与资金面",
+            "行业结构与主线",
+            "重点公司与市场结构",
+            "投资者行为与风险偏好",
+            "情景对比与关键变量",
+            "风险提示与监测指标",
+            "投资策略与结论",
+        ]
+        layouts = ["statement", "three_forces", "timeline", "matrix", "comparison", "section"]
+        expanded = list(slides)
+        while len(expanded) < target_content_pages:
+            index = len(expanded)
+            expanded.append(
+                {
+                    "title": angles[index % len(angles)],
+                    "body": evidence[index % len(evidence)],
+                    "layout": layouts[index % len(layouts)],
+                    "key_message": "本页仅整理已检索到的公开资料，并保留数据口径与适用边界。",
+                }
+            )
+        return expanded
 
     def _select_ppt_theme(self, user_input: str, focus: str) -> str:
         text = user_input or ""
@@ -1819,7 +3293,7 @@ class ConversationAgent:
 
     def _is_low_signal_source_sentence(self, text: str) -> bool:
         lowered = (text or "").lower()
-        return any(
+        if any(
             marker in lowered
             for marker in (
                 "skip to content",
@@ -1829,11 +3303,25 @@ class ConversationAgent:
                 "人浏览",
                 "目前我已经",
                 "扫一扫",
-                "如果",
                 "最希望",
                 "整合哪些工具",
             )
+        ):
+            return True
+        navigation_markers = (
+            "移动版",
+            "网页版",
+            "首页",
+            "快讯",
+            "要闻",
+            "数据资讯",
+            "盯盘面",
+            "看资金",
+            "沪市主板",
+            "深市主板",
+            "科创板",
         )
+        return sum(marker in text for marker in navigation_markers) >= 3
 
     def _is_low_signal_source_url(self, url: str) -> bool:
         return any(

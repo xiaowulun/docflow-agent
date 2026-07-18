@@ -29,6 +29,32 @@ def test_state_machine_allows_waiting_confirm_from_multiple_stages():
     assert can_transition(TaskStatus.AWAITING_CONFIRM, TaskStatus.EXECUTING)
 
 
+def test_orchestrator_reuses_the_same_task_after_ambiguity_resolution():
+    orchestrator = Orchestrator()
+    task = orchestrator.start_ambiguity_document(
+        user_input="帮我生成 PPT",
+        ambiguities=["缺少主题"],
+    )
+
+    resumed = orchestrator.replace_ambiguity_with_planned_document(
+        task.task_id,
+        user_input="帮我生成一份 OpenAI 与 Anthropic 的 PPT",
+        action=Action(
+            tool_name="create_presentation_from_outline",
+            action_type=ActionType.WRITE,
+            description="生成 PPT",
+            params={"title": "OpenAI 与 Anthropic"},
+        ),
+        plan_display="PPT 大纲",
+        expected_output="comparison.pptx",
+    )
+
+    assert resumed.task_id == task.task_id
+    assert resumed.status == TaskStatus.AWAITING_CONFIRM
+    assert resumed.confirmation_request is not None
+    assert resumed.confirmation_request.kind == ConfirmationKind.PLAN_REVIEW
+
+
 def test_orchestrator_requests_plan_review_confirmation(monkeypatch, tmp_path: Path):
     file_path = _make_file(tmp_path, "sample.docx")
     orchestrator = Orchestrator()
@@ -136,10 +162,7 @@ def test_orchestrator_requests_ambiguity_confirmation_during_analysis(
     assert current_task is not None
     assert current_task.status == TaskStatus.AWAITING_CONFIRM
     assert current_task.confirmation_request is not None
-    assert (
-        current_task.confirmation_request.kind
-        == ConfirmationKind.AMBIGUITY_RESOLUTION
-    )
+    assert current_task.confirmation_request.kind == ConfirmationKind.AMBIGUITY_RESOLUTION
     assert current_task.confirmation_request.stage == ConfirmationStage.ANALYZING
 
     orchestrator.confirm(task.task_id)

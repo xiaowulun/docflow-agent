@@ -1,14 +1,14 @@
 from apps.api.app.services.session_task_view import (
     build_session_tasks,
-    update_active_task,
-    get_active_task,
     clear_active_task,
+    get_active_task,
     get_all_active_tasks,
+    update_active_task,
 )
 from packages.schemas.conversation import Message, Session
 
 
-def test_pending_chat_file_write_is_visible_as_a_task():
+def test_pending_chat_file_write_is_visible_from_its_persisted_task_event():
     session = Session(title="测试", model="test")
     session.messages.append(
         Message(
@@ -22,7 +22,14 @@ def test_pending_chat_file_write_is_visible_as_a_task():
                             "arguments": {"title": "项目汇报"},
                         }
                     ]
-                }
+                },
+                "task_event": {
+                    "task_id": "write-task",
+                    "status": "awaiting_confirm",
+                    "runtime_mode": "document",
+                    "artifact_kind": "pptx",
+                    "steps": [{"label": "等待写入确认", "status": "active"}],
+                },
             },
         )
     )
@@ -30,8 +37,110 @@ def test_pending_chat_file_write_is_visible_as_a_task():
     tasks = build_session_tasks(session)
 
     assert tasks[0]["status"] == "awaiting_confirm"
+    assert tasks[0]["task_id"] == "write-task"
     assert tasks[0]["artifact_kind"] == "pptx"
-    assert tasks[0]["steps"][1]["label"] == "等待写入确认"
+    assert tasks[0]["steps"][0]["label"] == "等待写入确认"
+
+
+def test_session_task_view_does_not_infer_a_task_from_tool_output():
+    session = Session(title="测试", model="test")
+    session.messages.append(
+        Message(
+            role="tool",
+            content='{"file_path":"/tmp/report.docx","title":"报告","format":"docx"}',
+        )
+    )
+
+    assert build_session_tasks(session) == []
+
+
+def test_real_task_event_suppresses_duplicate_tool_output_fallback():
+    session = Session(title="测试", model="test")
+    session.messages.extend(
+        [
+            Message(
+                role="tool",
+                content='{"file_path":"/tmp/report.docx","title":"报告","format":"docx"}',
+            ),
+            Message(
+                role="assistant",
+                content="文件已生成并保存。",
+                metadata={
+                    "task_event": {
+                        "task_id": "task-report",
+                        "status": "done",
+                        "runtime_mode": "document",
+                        "execution_path": "direct_chat_tool",
+                        "result": {
+                            "success": True,
+                            "output_files": [
+                                {
+                                    "title": "报告",
+                                    "file_path": "/tmp/report.docx",
+                                    "output_format": "docx",
+                                }
+                            ],
+                        },
+                    }
+                },
+            ),
+        ]
+    )
+
+    tasks = build_session_tasks(session)
+
+    assert len(tasks) == 1
+    assert tasks[0]["task_id"] == "task-report"
+
+
+def test_real_task_event_suppresses_legacy_office_fallback():
+    session = Session(title="测试", model="test")
+    session.messages.extend(
+        [
+            Message(
+                role="assistant",
+                content="旧式 Office 结果",
+                metadata={
+                    "processing_mode": "evidence_docx",
+                    "content_focus": "overview",
+                    "output_files": [
+                        {
+                            "title": "旧报告",
+                            "file_path": "/tmp/legacy.docx",
+                            "output_format": "docx",
+                        }
+                    ],
+                },
+            ),
+            Message(
+                role="assistant",
+                content="真实任务结果",
+                metadata={
+                    "task_event": {
+                        "task_id": "task-real",
+                        "status": "done",
+                        "runtime_mode": "document",
+                        "execution_path": "research_then_document",
+                        "result": {
+                            "success": True,
+                            "output_files": [
+                                {
+                                    "title": "新报告",
+                                    "file_path": "/tmp/real.docx",
+                                    "output_format": "docx",
+                                }
+                            ],
+                        },
+                    }
+                },
+            ),
+        ]
+    )
+
+    tasks = build_session_tasks(session)
+
+    assert len(tasks) == 1
+    assert tasks[0]["task_id"] == "task-real"
 
 
 def test_update_active_task_stores_task_state():

@@ -152,6 +152,7 @@ export interface TaskEvent {
   progress_percent?: number;
   current_tool?: string | null;
   error_detail?: string | null;
+  task_snapshot?: Record<string, unknown>;
 }
 
 export interface ChatMessageMetadata {
@@ -163,8 +164,6 @@ export interface ChatMessageMetadata {
     tool_calls: { id: string; name: string; arguments: any }[];
   };
   response_ms?: number;
-  processing_mode?: string;
-  content_focus?: string;
   stage_timings_ms?: Record<string, number>;
 }
 
@@ -297,12 +296,14 @@ export type StreamEvent =
 export async function* sendMessageStream(
   sessionId: string,
   content: string,
-  fileIds: string[] = []
+  fileIds: string[] = [],
+  signal?: AbortSignal
 ): AsyncGenerator<StreamEvent> {
   const res = await fetch(`${API_BASE}/chat/sessions/${sessionId}/messages/stream`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ content, file_ids: fileIds }),
+    signal,
   });
 
   if (!res.ok) {
