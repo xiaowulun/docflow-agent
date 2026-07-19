@@ -15,7 +15,7 @@ def test_pending_chat_file_write_is_visible_from_its_persisted_task_event():
             role="assistant",
             content="等待确认",
             metadata={
-                "pending_file_write": {
+                "document_task": {
                     "tool_calls": [
                         {
                             "name": "create_presentation_from_outline",

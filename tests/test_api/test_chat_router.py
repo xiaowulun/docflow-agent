@@ -26,7 +26,7 @@ def test_confirm_session_task_handles_pending_chat_file_write(
             role="assistant",
             content="内容已准备好，等待确认。",
             metadata={
-                "pending_file_write": {
+                "document_task": {
                     "tool_calls": [
                         {
                             "id": "write-1",
@@ -48,10 +48,10 @@ def test_confirm_session_task_handles_pending_chat_file_write(
     calls = []
 
     class StubAgent:
-        def _complete_pending_file_write(self, current_session, user_input, _started_at):
+        def _complete_document_task(self, current_session, user_input, _started_at):
             calls.append(user_input)
             pending = current_session.messages[-1]
-            pending.metadata["pending_file_write"] = {}
+            pending.metadata["document_task"] = {}
             current_session.messages.append(Message(role="user", content=user_input))
             current_session.messages.append(
                 Message(
@@ -68,6 +68,12 @@ def test_confirm_session_task_handles_pending_chat_file_write(
             )
             current_session.status = SessionStatus.IDLE
             return current_session.messages[-1].content, []
+
+        def complete_document_task(
+            self, current_session, pending_message, started_at, *, confirmed, user_input
+        ):
+            self._complete_document_task(current_session, user_input, started_at)
+            return current_session.messages[-1]
 
     monkeypatch.setattr(chat_router, "get_session_store", lambda: store)
     monkeypatch.setattr(chat_router, "get_agent", lambda: StubAgent())
@@ -141,7 +147,7 @@ def test_send_message_stream_confirms_pending_chat_file_write_without_office_fal
             role="assistant",
             content="内容已准备好，等待确认。",
             metadata={
-                "pending_file_write": {
+                "document_task": {
                     "tool_calls": [
                         {
                             "id": "write-1",
@@ -162,7 +168,7 @@ def test_send_message_stream_confirms_pending_chat_file_write_without_office_fal
     store.update(session.id)
 
     class StubAgent:
-        def _complete_pending_file_write(self, current_session, user_input, _started_at):
+        def _complete_document_task(self, current_session, user_input, _started_at):
             assert user_input == "确认"
             current_session.messages.append(Message(role="user", content=user_input))
             current_session.messages.append(
@@ -180,6 +186,19 @@ def test_send_message_stream_confirms_pending_chat_file_write_without_office_fal
             )
             current_session.status = SessionStatus.IDLE
             return "已完成文件写入", []
+
+        def complete_document_task(
+            self, current_session, pending_message, started_at, *, confirmed, user_input
+        ):
+            self._complete_document_task(current_session, user_input, started_at)
+            return current_session.messages[-1]
+
+        def stream_document_task(
+            self, current_session, pending_message, started_at, *, confirmed, user_input
+        ):
+            self._complete_document_task(current_session, user_input, started_at)
+            yield "已完成文件写入"
+            yield "\0DONE\0"
 
         def stream_complete_pending_office_task(self, *_args):
             raise AssertionError("普通待写入任务不应走 Office fallback")
@@ -366,7 +385,7 @@ def test_maybe_handle_task_message_routes_office_clarification_followup(monkeypa
                         "kind": "ambiguity_resolution",
                     },
                 },
-                "office_clarification_payload": {
+                "document_task": {
                     "doc_kind": "ppt",
                     "topic": "ai发展",
                     "focus": "overview",
@@ -423,7 +442,7 @@ def test_clarification_followup_streams_analyzing_before_replanning(tmp_path, mo
                     "plan_display": "等待范围确认",
                     "confirmation_request": {"kind": "ambiguity_resolution"},
                 },
-                "office_clarification_payload": {
+                "document_task": {
                     "orchestrator_task_id": "clarify-1",
                     "doc_kind": "ppt",
                     "topic": "A股市场分析",
@@ -459,7 +478,7 @@ def test_clarification_followup_streams_analyzing_before_replanning(tmp_path, mo
             break
 
     task_events = [
-        json.loads(line[6:])["task"]
+        json.loads(line[6:])["payload"]
         for chunk in chunks
         for line in chunk.splitlines()
         if line.startswith("data: ") and json.loads(line[6:]).get("type") == "task_event"
@@ -483,7 +502,7 @@ def test_maybe_handle_task_message_can_reject_office_clarification():
                         "kind": "ambiguity_resolution",
                     },
                 },
-                "office_clarification_payload": {
+                "document_task": {
                     "doc_kind": "ppt",
                     "topic": "ai发展",
                     "focus": "overview",
@@ -711,7 +730,7 @@ def test_confirm_session_task_stream_emits_executing_event(tmp_path, monkeypatch
             role="assistant",
             content="等待确认",
             metadata={
-                "office_task_payload": {"doc_kind": "ppt", "topic": "test"},
+                "document_task": {"doc_kind": "ppt", "topic": "test", "compose_payload": {}},
                 "task_event": {
                     "task_id": "task-123",
                     "status": "awaiting_confirm",
@@ -727,6 +746,13 @@ def test_confirm_session_task_stream_emits_executing_event(tmp_path, monkeypatch
             yield '\0TASK_EVENT:{"task_id":"task-123","status":"executing","message":"执行中..."}\0'
             yield '\0TASK_EVENT:{"task_id":"task-123","status":"done","message":"完成"}\0'
             yield "\0DONE\0"
+
+        def stream_document_task(
+            self, session, pending_message, started_at, *, confirmed, user_input
+        ):
+            yield from self.stream_complete_pending_office_task(
+                session, pending_message, started_at
+            )
 
         def reject_pending_office_task(self, pending_message, started_at):
             return Message(
@@ -767,7 +793,7 @@ def test_confirm_session_task_stream_can_reject(tmp_path, monkeypatch):
             role="assistant",
             content="等待确认",
             metadata={
-                "office_task_payload": {"doc_kind": "ppt", "topic": "test"},
+                "document_task": {"doc_kind": "ppt", "topic": "test", "compose_payload": {}},
                 "task_event": {
                     "task_id": "task-123",
                     "status": "awaiting_confirm",
@@ -782,6 +808,19 @@ def test_confirm_session_task_stream_can_reject(tmp_path, monkeypatch):
         def stream_complete_pending_office_task(self, session, pending_message, started_at):
             yield '\0TASK_EVENT:{"task_id":"task-123","status":"executing"}\0'
             yield "\0DONE\0"
+
+        def stream_document_task(
+            self, session, pending_message, started_at, *, confirmed, user_input
+        ):
+            if confirmed:
+                yield from self.stream_complete_pending_office_task(
+                    session, pending_message, started_at
+                )
+            else:
+                message = self.reject_pending_office_task(pending_message, started_at)
+                yield f"\0TASK_EVENT:{json.dumps(message.metadata['task_event'])}\0"
+                yield message.content
+                yield "\0DONE\0"
 
         def reject_pending_office_task(self, pending_message, started_at):
             return Message(

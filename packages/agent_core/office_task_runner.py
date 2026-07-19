@@ -16,7 +16,7 @@ from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
-from packages.schemas.conversation import Message, Session, SessionStatus
+from packages.schemas.conversation import Message, Session
 
 
 class OfficeTaskRunner:
@@ -226,7 +226,7 @@ class OfficeTaskRunner:
                 "response_ms": self._owner._elapsed_ms(response_started_at),
                 "stage_timings_ms": stage_timings_ms,
                 "task_event": task_event,
-                "office_task_payload": {
+                "document_task": {
                     "orchestrator_task_id": orchestrator_task_id,
                     "task_snapshot": task_snapshot,
                     "doc_kind": doc_kind,
@@ -249,7 +249,7 @@ class OfficeTaskRunner:
         *,
         orchestrator: Any | None = None,
     ) -> Message:
-        payload = pending_message.metadata.get("office_task_payload") or {}
+        payload = pending_message.metadata.get("document_task") or {}
         if not payload.get("orchestrator_task_id") or orchestrator is None:
             return self._orchestrator_unavailable_message(pending_message, response_started_at)
         return self._complete_orchestrated_office_task(
@@ -267,7 +267,7 @@ class OfficeTaskRunner:
         orchestrator: Any,
     ) -> Message:
         """Delegate lifecycle decisions to Orchestrator; keep Office I/O local."""
-        payload = pending_message.metadata.get("office_task_payload") or {}
+        payload = pending_message.metadata.get("document_task") or {}
         task_id = str(payload["orchestrator_task_id"])
         doc_kind = str(payload.get("doc_kind") or "docx")
         topic = str(payload.get("topic") or "").strip()
@@ -391,7 +391,7 @@ class OfficeTaskRunner:
         response_started_at: float,
         orchestrator: Any,
     ) -> Message:
-        payload = pending_message.metadata.get("office_task_payload") or {}
+        payload = pending_message.metadata.get("document_task") or {}
         task_id = str(payload["orchestrator_task_id"])
         doc_kind = str(payload.get("doc_kind") or "docx")
         topic = str(payload.get("topic") or "").strip()
@@ -427,7 +427,7 @@ class OfficeTaskRunner:
         response_started_at: float,
     ) -> Message:
         """Fail closed when a persisted chat task cannot recover its runtime."""
-        payload = pending_message.metadata.get("office_task_payload") or {}
+        payload = pending_message.metadata.get("document_task") or {}
         task_id = str(payload.get("orchestrator_task_id") or "office_task")
         return Message(
             role="assistant",
@@ -451,7 +451,7 @@ class OfficeTaskRunner:
         *,
         orchestrator: Any | None = None,
     ) -> Message:
-        payload = pending_message.metadata.get("office_task_payload") or {}
+        payload = pending_message.metadata.get("document_task") or {}
         if not payload.get("orchestrator_task_id") or orchestrator is None:
             return self._orchestrator_unavailable_message(pending_message, response_started_at)
         return self._reject_orchestrated_office_task(
@@ -467,7 +467,7 @@ class OfficeTaskRunner:
         user_input: str,
         response_started_at: float,
     ) -> Message:
-        payload = dict(pending_message.metadata.get("office_clarification_payload") or {})
+        payload = dict(pending_message.metadata.get("document_task") or {})
         task_id = str(payload.get("orchestrator_task_id") or "")
         orchestrator = self._owner._resolve_document_orchestrator(
             task_id,
@@ -555,7 +555,7 @@ class OfficeTaskRunner:
         user_input: str,
         response_started_at: float,
     ) -> Generator[str, None, None]:
-        payload = dict(pending_message.metadata.get("office_clarification_payload") or {})
+        payload = dict(pending_message.metadata.get("document_task") or {})
         task_id = str(payload.get("orchestrator_task_id") or "")
         orchestrator = self._owner._resolve_document_orchestrator(
             task_id,
@@ -587,7 +587,6 @@ class OfficeTaskRunner:
                 },
             )
             session.messages.append(failed)
-            session.status = SessionStatus.ERROR
             session.touch()
             yield f"\0TASK_EVENT:{json.dumps(failed.metadata['task_event'], ensure_ascii=False)}\0"
             yield failed.content
@@ -613,8 +612,6 @@ class OfficeTaskRunner:
                     metadata={"response_ms": self._owner._elapsed_ms(response_started_at)},
                 )
             )
-            session.status = SessionStatus.AWAITING_CONFIRMATION
-            session.touch()
             yield fallback
             yield "\0DONE\0"
             return
@@ -634,8 +631,6 @@ class OfficeTaskRunner:
                 task_id=task_id,
             )
             session.messages.append(clarification_reply)
-            session.status = SessionStatus.AWAITING_CONFIRMATION
-            session.touch()
             clarification_event = clarification_reply.metadata["task_event"]
             yield f"\0TASK_EVENT:{json.dumps(clarification_event, ensure_ascii=False)}\0"
             yield clarification_message
@@ -666,8 +661,6 @@ class OfficeTaskRunner:
                     },
                 )
             )
-            session.status = SessionStatus.ERROR
-            session.touch()
             yield f"\0TASK_EVENT:{json.dumps(failed_event, ensure_ascii=False)}\0"
             yield error_text
             yield "\0DONE\0"
@@ -687,8 +680,6 @@ class OfficeTaskRunner:
             task_id=task_id,
         )
         session.messages.append(pending_reply)
-        session.status = SessionStatus.AWAITING_CONFIRMATION
-        session.touch()
         pending_event = pending_reply.metadata["task_event"]
         yield f"\0TASK_EVENT:{json.dumps(pending_event, ensure_ascii=False)}\0"
         yield pending_reply.content
@@ -716,15 +707,13 @@ class OfficeTaskRunner:
         *,
         orchestrator: Any | None = None,
     ) -> Generator[str, None, None]:
-        payload = pending_message.metadata.get("office_task_payload") or {}
+        payload = pending_message.metadata.get("document_task") or {}
         if not payload.get("orchestrator_task_id") or orchestrator is None:
             final_message = self._orchestrator_unavailable_message(
                 pending_message,
                 response_started_at,
             )
             session.messages.append(final_message)
-            session.status = SessionStatus.ERROR
-            session.touch()
             task_event = final_message.metadata["task_event"]
             yield f"\0TASK_EVENT:{json.dumps(task_event, ensure_ascii=False)}\0"
             yield final_message.content
@@ -757,12 +746,6 @@ class OfficeTaskRunner:
         )
         yield from self._owner._yield_logged_tool_events(session, compose_message_start)
         session.messages.append(final_message)
-        session.status = (
-            SessionStatus.ERROR
-            if final_message.metadata.get("task_event", {}).get("status") == "failed"
-            else SessionStatus.IDLE
-        )
-        session.touch()
         final_event = final_message.metadata["task_event"]
         yield f"\0TASK_EVENT:{json.dumps(final_event, ensure_ascii=False)}\0"
         yield final_message.content

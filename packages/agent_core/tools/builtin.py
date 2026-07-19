@@ -200,6 +200,8 @@ def _merge_document_with_resolved_template(
     data: dict,
 ) -> dict:
     """Expose OfficeCLI merge while allowing a catalog template ID as input."""
+    if Path(output_path).suffix.lower() in {".xlsx", ".pdf"}:
+        return {"error": "M0 期间仅允许生成 docx 或 pptx，xlsx/pdf 写入已禁用"}
     return merge_document(_resolve_office_file_path(template_path), output_path, data)
 
 
@@ -2282,6 +2284,24 @@ def _canonical_search_url(url: str) -> str:
     )
 
 
+M0_DISABLED_WRITE_TOOLS = {
+    "create_xlsx",
+    "set_xlsx",
+    "add_xlsx",
+    "remove_xlsx",
+    "move_xlsx",
+    "swap_xlsx",
+    "raw_set_xlsx",
+    "batch_xlsx",
+    "import_xlsx",
+}
+
+
+def _is_m0_exposed_schema(schema: dict) -> bool:
+    """Keep xlsx read-only while M0 converges document writes."""
+    return schema.get("function", {}).get("name") not in M0_DISABLED_WRITE_TOOLS
+
+
 BUILTIN_TOOLS = [
     list_contents_schema,
     read_content_schema,
@@ -2293,7 +2313,7 @@ BUILTIN_TOOLS = [
     render_document_template_schema,
     create_presentation_from_outline_schema,
     web_search_schema,
-] + OFFICECLI_SCHEMAS
+] + [schema for schema in OFFICECLI_SCHEMAS if _is_m0_exposed_schema(schema)]
 
 
 BUILTIN_TOOL_FUNCS = {
@@ -2308,7 +2328,6 @@ BUILTIN_TOOL_FUNCS = {
     "create_presentation_from_outline": create_presentation_from_outline,
     "web_search": web_search,
     "create_docx": create_docx,
-    "create_xlsx": create_xlsx,
     "create_pptx": create_pptx,
     "view_docx": _with_resolved_office_file_path(view_docx),
     "view_xlsx": view_xlsx,
@@ -2320,29 +2339,22 @@ BUILTIN_TOOL_FUNCS = {
     "query_xlsx": query_xlsx,
     "query_pptx": _with_resolved_office_file_path(query_pptx),
     "set_docx": _with_resolved_office_file_path(set_docx),
-    "set_xlsx": set_xlsx,
     "set_pptx": _with_resolved_office_file_path(set_pptx),
     "add_docx": _with_resolved_office_file_path(add_docx),
-    "add_xlsx": add_xlsx,
     "add_pptx": _with_resolved_office_file_path(add_pptx),
     "remove_docx": _with_resolved_office_file_path(remove_docx),
-    "remove_xlsx": remove_xlsx,
     "remove_pptx": _with_resolved_office_file_path(remove_pptx),
     "merge_document": _merge_document_with_resolved_template,
     "office_help": office_help,
     "move_docx": _with_resolved_office_file_path(move_docx),
-    "move_xlsx": move_xlsx,
     "move_pptx": _with_resolved_office_file_path(move_pptx),
     "swap_docx": _with_resolved_office_file_path(swap_docx),
-    "swap_xlsx": swap_xlsx,
     "swap_pptx": _with_resolved_office_file_path(swap_pptx),
     "validate_docx": _with_resolved_office_file_path(validate_docx),
     "validate_xlsx": validate_xlsx,
     "validate_pptx": _with_resolved_office_file_path(validate_pptx),
     "batch_docx": _with_resolved_office_file_path(batch_docx),
-    "batch_xlsx": batch_xlsx,
     "batch_pptx": _with_resolved_office_file_path(batch_pptx),
-    "import_xlsx": import_xlsx,
 }
 
 

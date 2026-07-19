@@ -183,10 +183,15 @@ class ConversationAgent:
             assistant 的最终回复文本
         """
         response_started_at = perf_counter()
-        pending_reply = self._complete_pending_file_write(session, user_input, response_started_at)
+        pending_reply = self._complete_document_task(session, user_input, response_started_at)
         if pending_reply is not None:
             return pending_reply[0]
-        session.messages.append(Message(role="user", content=user_input))
+        if not (
+            session.messages
+            and session.messages[-1].role == "user"
+            and session.messages[-1].content == user_input
+        ):
+            session.messages.append(Message(role="user", content=user_input))
 
         if session.title == "新会话" and len(session.messages) == 1:
             session.title = user_input[:20] + ("..." if len(user_input) > 20 else "")
@@ -347,7 +352,7 @@ class ConversationAgent:
         工具调用过程通过特殊事件通知前端。
         """
         response_started_at = perf_counter()
-        pending_reply = self._complete_pending_file_write(session, user_input, response_started_at)
+        pending_reply = self._complete_document_task(session, user_input, response_started_at)
         if pending_reply is not None:
             reply, results = pending_reply
             for name, result in results:
@@ -689,7 +694,7 @@ class ConversationAgent:
                 role="assistant",
                 content=reply,
                 metadata={
-                    "pending_file_write": pending,
+                    "document_task": pending,
                     "response_ms": _elapsed_ms(response_started_at),
                     "task_event": {
                         "task_id": task.task_id,
@@ -712,7 +717,7 @@ class ConversationAgent:
         session.touch()
         return reply
 
-    def _complete_pending_file_write(
+    def _complete_document_task(
         self,
         session: Session,
         user_input: str,
@@ -723,14 +728,14 @@ class ConversationAgent:
             (
                 message
                 for message in reversed(session.messages)
-                if (message.metadata or {}).get("pending_file_write")
+                if (message.metadata or {}).get("document_task", {}).get("tool_calls")
             ),
             None,
         )
         if pending_message is None:
             return None
 
-        pending = (pending_message.metadata or {}).get("pending_file_write") or {}
+        pending = (pending_message.metadata or {}).get("document_task") or {}
         task_id = str(pending.get("orchestrator_task_id") or "")
         orchestrator = self._resolve_document_orchestrator(
             task_id,
@@ -753,7 +758,7 @@ class ConversationAgent:
             return reply, []
         if orchestrator is None or not task_id:
             reply = "无法恢复待确认的文件写入任务；为避免未确认写入，本次不会执行。请重新发起请求。"
-            pending_message.metadata["pending_file_write"] = {}
+            pending_message.metadata["document_task"] = {}
             session.messages.append(
                 Message(
                     role="assistant",
@@ -775,7 +780,7 @@ class ConversationAgent:
             return reply, []
         if intent is False:
             reply = "已取消，本次没有写入任何文件。"
-            pending_message.metadata["pending_file_write"] = {}
+            pending_message.metadata["document_task"] = {}
             orchestrator.reject_confirmation(task_id)
             session.messages.append(
                 Message(
@@ -797,7 +802,7 @@ class ConversationAgent:
             return reply, []
 
         raw_calls = list(pending.get("tool_calls") or [])
-        pending_message.metadata["pending_file_write"] = {}
+        pending_message.metadata["document_task"] = {}
         results: list[tuple[str, dict]] = []
         raw_call_ids = [str(raw_call.get("id") or "") for raw_call in raw_calls]
         raw_call_index = 0
@@ -1873,7 +1878,7 @@ class ConversationAgent:
             metadata={
                 "response_ms": _elapsed_ms(response_started_at),
                 "task_event": task_event,
-                "office_clarification_payload": {
+                "document_task": {
                     "orchestrator_task_id": task.task_id,
                     "task_snapshot": orchestrator.snapshot_task(task.task_id),
                     "doc_kind": doc_kind,
@@ -1890,7 +1895,7 @@ class ConversationAgent:
         pending_message: Message,
         response_started_at: float,
     ) -> Message:
-        payload = pending_message.metadata.get("office_task_payload") or {}
+        payload = pending_message.metadata.get("document_task") or {}
         task_id = str(payload.get("orchestrator_task_id", ""))
         orchestrator = self._resolve_document_orchestrator(task_id, payload.get("task_snapshot"))
         return self._office_task_runner().complete_pending_office_task(
@@ -1900,12 +1905,73 @@ class ConversationAgent:
             orchestrator=orchestrator,
         )
 
+    def complete_document_task(
+        self,
+        session: Session,
+        pending_message: Message,
+        response_started_at: float,
+        *,
+        confirmed: bool,
+        user_input: str,
+    ) -> Message:
+        """Complete one persisted document task regardless of its adapter.
+
+        The channel layer calls this single seam.  Tool-backed writes and Office
+        writes share the same persisted task and Orchestrator gate; adapter
+        selection is private to the runtime boundary.
+        """
+        payload = pending_message.metadata.get("document_task") or {}
+        if payload.get("tool_calls"):
+            self._complete_document_task(session, user_input, response_started_at)
+            return session.messages[-1]
+
+        task_message = (
+            self.complete_pending_office_task(session, pending_message, response_started_at)
+            if confirmed
+            else self.reject_pending_office_task(pending_message, response_started_at)
+        )
+        session.messages.append(task_message)
+        return task_message
+
+    def stream_document_task(
+        self,
+        session: Session,
+        pending_message: Message,
+        response_started_at: float,
+        *,
+        confirmed: bool,
+        user_input: str,
+    ):
+        """Stream the one document-task runtime seam used by API channels."""
+        payload = pending_message.metadata.get("document_task") or {}
+        if payload.get("tool_calls"):
+            reply, _results = self._complete_document_task(session, user_input, response_started_at)
+            task_event = (session.messages[-1].metadata or {}).get("task_event")
+            if task_event:
+                yield f"\0TASK_EVENT:{json.dumps(task_event, ensure_ascii=False)}\0"
+            yield reply
+            yield "\0DONE\0"
+            return
+
+        if confirmed:
+            yield from self.stream_complete_pending_office_task(
+                session, pending_message, response_started_at
+            )
+            return
+
+        task_message = self.reject_pending_office_task(pending_message, response_started_at)
+        session.messages.append(task_message)
+        task_event = json.dumps(task_message.metadata["task_event"], ensure_ascii=False)
+        yield f"\0TASK_EVENT:{task_event}\0"
+        yield task_message.content
+        yield "\0DONE\0"
+
     def reject_pending_office_task(
         self,
         pending_message: Message,
         response_started_at: float,
     ) -> Message:
-        payload = pending_message.metadata.get("office_task_payload") or {}
+        payload = pending_message.metadata.get("document_task") or {}
         task_id = str(payload.get("orchestrator_task_id", ""))
         orchestrator = self._resolve_document_orchestrator(task_id, payload.get("task_snapshot"))
         return self._office_task_runner().reject_pending_office_task(
@@ -1935,7 +2001,7 @@ class ConversationAgent:
         )
 
     def stream_complete_pending_office_task(self, session, pending_message, response_started_at):
-        payload = pending_message.metadata.get("office_task_payload") or {}
+        payload = pending_message.metadata.get("document_task") or {}
         task_id = str(payload.get("orchestrator_task_id", ""))
         yield from self._office_task_runner().stream_complete_pending_office_task(
             session,

@@ -88,6 +88,8 @@ class Session(BaseModel):
     updated_at: datetime = Field(default_factory=datetime.now)
     context_summary: str = ""
     context_summary_up_to: int = 0
+    # Persisted per-session SSE cursor used for reconnect de-duplication.
+    sse_sequence: int = 0
     # 当前会话中用户正在处理的内容对象。它是后续“这份/整理成 Word”等
     # 指代的唯一持久化锚点，而不是从最近一条消息猜测出来的临时状态。
     active_content_id: str | None = None

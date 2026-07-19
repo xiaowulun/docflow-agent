@@ -172,8 +172,9 @@ export interface ChatMessageMetadata {
   task_event?: TaskEvent;
   output_files?: OutputFileRef[];
   research_artifact?: ResearchArtifact;
-  pending_file_write?: {
+  document_task?: {
     tool_calls: { id: string; name: string; arguments: any }[];
+    [key: string]: unknown;
   };
   response_ms?: number;
   stage_timings_ms?: Record<string, number>;
@@ -304,6 +305,39 @@ export type StreamEvent =
   | { type: "done" }
   | { type: "error"; message: string };
 
+type StreamEnvelope = {
+  type: StreamEvent["type"];
+  payload: Record<string, unknown>;
+};
+
+function decodeStreamEvent(data: string): StreamEvent {
+  const envelope = JSON.parse(data) as StreamEnvelope;
+  const payload = envelope.payload || {};
+  switch (envelope.type) {
+    case "text":
+      return { type: "text", content: String(payload.content || "") };
+    case "tool_call":
+      return { type: "tool_call", tools: (payload.tools || []) as string[] };
+    case "tool_result":
+      return {
+        type: "tool_result",
+        name: String(payload.name || ""),
+        result: payload.result,
+      };
+    case "task_event":
+      return { type: "task_event", task: payload as unknown as TaskEvent };
+    case "error":
+      return {
+        type: "error",
+        message: String(payload.error_detail || payload.error || "流式请求失败"),
+      };
+    case "done":
+      return { type: "done" };
+    default:
+      throw new Error(`未知 SSE 事件类型: ${envelope.type}`);
+  }
+}
+
 /** 流式发送消息，返回异步迭代器 */
 export async function* sendMessageStream(
   sessionId: string,
@@ -346,8 +380,7 @@ export async function* sendMessageStream(
           const data = line.slice(6);
           if (data.trim()) {
             try {
-              const parsed = JSON.parse(data) as StreamEvent;
-              yield parsed;
+              yield decodeStreamEvent(data);
             } catch (e) {
               console.warn("SSE 解析失败:", data, e);
             }
@@ -455,8 +488,7 @@ export async function* confirmSessionTaskStream(
           const data = line.slice(6);
           if (data.trim()) {
             try {
-              const parsed = JSON.parse(data) as StreamEvent;
-              yield parsed;
+              yield decodeStreamEvent(data);
             } catch (e) {
               console.warn("SSE 解析失败:", data, e);
             }

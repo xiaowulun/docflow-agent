@@ -61,7 +61,7 @@ def test_office_task_stream_fails_closed_without_runtime_state():
         role="assistant",
         content="等待确认",
         metadata={
-            "office_task_payload": {
+            "document_task": {
                 "doc_kind": "docx",
                 "topic": "AI 行业影响",
                 "focus": "overview",
@@ -110,9 +110,9 @@ def test_direct_file_write_confirmation_uses_orchestrator_lifecycle(monkeypatch,
 
     agent._request_file_write_confirmation(session, [tool_call], 0.0)
     pending = session.messages[-1]
-    task_id = pending.metadata["pending_file_write"]["orchestrator_task_id"]
+    task_id = pending.metadata["document_task"]["orchestrator_task_id"]
 
-    reply, _results = agent._complete_pending_file_write(session, "确认", 0.0)
+    reply, _results = agent._complete_document_task(session, "确认", 0.0)
 
     assert reply.startswith("文件已生成")
     assert session.messages[-1].metadata["task_event"]["task_id"] == task_id
@@ -141,7 +141,7 @@ def test_pending_direct_file_write_does_not_create_a_second_sidebar_task():
     assert len(tasks) == 1
     assert (
         tasks[0]["task_id"]
-        == session.messages[-1].metadata["pending_file_write"]["orchestrator_task_id"]
+        == session.messages[-1].metadata["document_task"]["orchestrator_task_id"]
     )
 
 
@@ -188,14 +188,14 @@ def test_direct_file_write_confirmation_can_restore_orchestrator_from_snapshot(
     monkeypatch.setattr(conversation_module, "get_tool_func", lambda _name: write_file)
 
     agent._request_file_write_confirmation(session, [tool_call], 0.0)
-    task_id = session.messages[-1].metadata["pending_file_write"]["orchestrator_task_id"]
+    task_id = session.messages[-1].metadata["document_task"]["orchestrator_task_id"]
 
     # Simulate a process restart: runtime cache is gone, session metadata remains.
     get_task_runtime_registry().clear()
     restarted = ConversationAgent.__new__(ConversationAgent)
     restarted._document_orchestrators = {}
 
-    reply, _results = restarted._complete_pending_file_write(session, "确认", 0.0)
+    reply, _results = restarted._complete_document_task(session, "确认", 0.0)
 
     assert reply.startswith("文件已生成")
     assert session.messages[-1].metadata["task_event"]["task_id"] == task_id

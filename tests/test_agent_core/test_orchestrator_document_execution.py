@@ -227,11 +227,11 @@ def test_conversation_office_plan_uses_orchestrator_as_its_only_lifecycle_owner(
         response_started_at=0.0,
     )
 
-    task_id = pending.metadata["office_task_payload"]["orchestrator_task_id"]
+    task_id = pending.metadata["document_task"]["orchestrator_task_id"]
     assert "document_job" not in pending.metadata
     assert (
         pending.metadata["task_event"]["task_snapshot"]
-        == pending.metadata["office_task_payload"]["task_snapshot"]
+        == pending.metadata["document_task"]["task_snapshot"]
     )
     task = agent._document_orchestrators[task_id].get_task(task_id)
     assert task is not None
@@ -253,7 +253,7 @@ def test_orchestrated_pending_message_fails_closed_without_runtime_state(monkeyp
         role="assistant",
         content="等待确认",
         metadata={
-            "office_task_payload": {
+            "document_task": {
                 "orchestrator_task_id": "task-after-restart",
                 "doc_kind": "ppt",
             }
@@ -294,10 +294,10 @@ def test_orchestrated_office_task_can_restore_from_sqlite_snapshot(monkeypatch, 
         research_summary={},
         response_started_at=0.0,
     )
-    task_id = pending.metadata["office_task_payload"]["orchestrator_task_id"]
+    task_id = pending.metadata["document_task"]["orchestrator_task_id"]
     quality_store = TaskQualityStore(database_path=tmp_path / "task-quality.db")
     quality_store.upsert_task_event(pending.metadata["task_event"], session_id="session-1")
-    pending.metadata["office_task_payload"].pop("task_snapshot")
+    pending.metadata["document_task"].pop("task_snapshot")
     monkeypatch.setattr(conversation_module, "get_task_quality_store", lambda: quality_store)
 
     get_task_runtime_registry().clear()
