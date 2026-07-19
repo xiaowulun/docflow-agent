@@ -3,7 +3,8 @@
 
 定义任务状态流转规则，校验状态转换是否合法。
 状态流转：
-    created -> analyzing -> planned -> awaiting_confirm -> executing -> verifying -> done / failed / rejected
+    created -> analyzing -> planned -> awaiting_confirm -> executing -> verifying
+    -> done / failed / rejected
 
 说明：
     awaiting_confirm 是统一阻塞态，具体等待原因通过 confirmation_request.kind 表达。

@@ -261,9 +261,7 @@ OFFICECLI_SCHEMAS = [
                     },
                     "data": {
                         "type": "object",
-                        "description": (
-                            '占位符数据，例如 {"client": "Acme", "total": "$5,200"}。'
-                        ),
+                        "description": ('占位符数据，例如 {"client": "Acme", "total": "$5,200"}。'),
                     },
                 },
                 "required": ["template_path", "output_path", "data"],
@@ -473,7 +471,8 @@ def _batch_schema(fmt: str, ext: str) -> dict:
                         "type": "array",
                         "description": (
                             "命令列表，每个命令是一个字典。"
-                            '例如：[{"command": "add", "parent": "/body", "type": "paragraph", "props": {"text": "Hello"}}]'
+                            '例如：[{"command": "add", "parent": "/body", '
+                            '"type": "paragraph", "props": {"text": "Hello"}}]'
                         ),
                         "items": {
                             "type": "object",
@@ -488,46 +487,48 @@ def _batch_schema(fmt: str, ext: str) -> dict:
 
 
 # 添加 move/swap/validate/batch schema
-OFFICECLI_SCHEMAS.extend([
-    _move_schema("docx", "docx"),
-    _move_schema("xlsx", "xlsx"),
-    _move_schema("pptx", "pptx"),
-    _swap_schema("docx", "docx"),
-    _swap_schema("xlsx", "xlsx"),
-    _swap_schema("pptx", "pptx"),
-    _validate_schema("docx", "docx"),
-    _validate_schema("xlsx", "xlsx"),
-    _validate_schema("pptx", "pptx"),
-    _batch_schema("docx", "docx"),
-    _batch_schema("xlsx", "xlsx"),
-    _batch_schema("pptx", "pptx"),
-    {
-        "type": "function",
-        "function": {
-            "name": "import_xlsx",
-            "description": "导入 CSV/TSV 数据到 Excel 工作表。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "file_path": {
-                        "type": "string",
-                        "description": "Excel 文件路径。",
+OFFICECLI_SCHEMAS.extend(
+    [
+        _move_schema("docx", "docx"),
+        _move_schema("xlsx", "xlsx"),
+        _move_schema("pptx", "pptx"),
+        _swap_schema("docx", "docx"),
+        _swap_schema("xlsx", "xlsx"),
+        _swap_schema("pptx", "pptx"),
+        _validate_schema("docx", "docx"),
+        _validate_schema("xlsx", "xlsx"),
+        _validate_schema("pptx", "pptx"),
+        _batch_schema("docx", "docx"),
+        _batch_schema("xlsx", "xlsx"),
+        _batch_schema("pptx", "pptx"),
+        {
+            "type": "function",
+            "function": {
+                "name": "import_xlsx",
+                "description": "导入 CSV/TSV 数据到 Excel 工作表。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": {
+                            "type": "string",
+                            "description": "Excel 文件路径。",
+                        },
+                        "parent_path": {
+                            "type": "string",
+                            "description": "目标工作表路径，例如 /Sheet1。",
+                        },
+                        "source_file": {
+                            "type": "string",
+                            "description": "源数据文件路径（CSV 或 TSV）。",
+                        },
+                        "format": {
+                            "type": "string",
+                            "description": "数据格式，可选 csv | tsv。",
+                        },
                     },
-                    "parent_path": {
-                        "type": "string",
-                        "description": "目标工作表路径，例如 /Sheet1。",
-                    },
-                    "source_file": {
-                        "type": "string",
-                        "description": "源数据文件路径（CSV 或 TSV）。",
-                    },
-                    "format": {
-                        "type": "string",
-                        "description": "数据格式，可选 csv | tsv。",
-                    },
+                    "required": ["file_path", "parent_path", "source_file"],
                 },
-                "required": ["file_path", "parent_path", "source_file"],
             },
         },
-    },
-])
+    ]
+)

@@ -113,7 +113,5 @@ def test_seeded_five_word_and_ppt_requests_do_not_deviate_from_expected_routes()
 
         assert result is not None
         intent = result["document_intent"]
-        assert intent["output_format"] == (
-            "pptx" if expected_format == "ppt" else "docx"
-        )
+        assert intent["output_format"] == ("pptx" if expected_format == "ppt" else "docx")
         assert intent["request_kind"] == expected_kind

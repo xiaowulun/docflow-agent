@@ -12,9 +12,9 @@ class LayoutSlot(BaseModel):
     """布局插槽"""
 
     slot_id: str
-    slot_type: str  # "title", "subtitle", "body", "chart", "image", "table", "icon", "list", "text"
+    slot_type: str  # title | subtitle | body | chart | image | table | icon | list | text
     position: dict  # {x: float, y: float, width: float, height: float} in cm
-    constraints: dict = Field(default_factory=dict)  # {max_text_length: int, min_font_size: int, ...}
+    constraints: dict = Field(default_factory=dict)
 
 
 class SlideLayout(BaseModel):
@@ -251,12 +251,14 @@ def apply_layout_to_slide(slide: dict, layout: SlideLayout) -> dict:
             if "min_font_size" in slot.constraints:
                 props["font_size"] = f"{slot.constraints['min_font_size']}pt"
 
-            commands.append({
-                "command": "add",
-                "parent": "/slide[-1]",
-                "type": element_type,
-                "props": props,
-            })
+            commands.append(
+                {
+                    "command": "add",
+                    "parent": "/slide[-1]",
+                    "type": element_type,
+                    "props": props,
+                }
+            )
 
     return {"commands": commands}
 

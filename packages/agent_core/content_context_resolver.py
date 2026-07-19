@@ -95,8 +95,7 @@ class ContentContextResolver:
         active: dict[str, Any],
     ) -> str:
         candidate_text = "\n".join(
-            f"- id={item.get('id')}; title={item.get('title')}"
-            for item in candidates[:5]
+            f"- id={item.get('id')}; title={item.get('title')}" for item in candidates[:5]
         )
         return (
             "你是文档上下文判定角色。只判断用户这句话是否应继续当前内容，"

@@ -134,7 +134,6 @@ docflow-agent/
 │   └── schemas/                # Pydantic 数据模型
 ├── storage/                    # 上传文件、输出文件、会话和文档索引
 ├── tests/                      # 测试
-├── ARCHITECTURE.md             # 架构说明
 └── config.py                   # 全局配置
 ```
 

@@ -639,7 +639,7 @@ def test_file_write_is_deferred_until_user_confirms(monkeypatch, tmp_path):
         return {"file_path": str(output_path)}
 
     monkeypatch.setattr(conversation, "get_tool_func", lambda _name: write_file)
-    reply, results = agent._complete_pending_file_write(session, "确认", 0)
+    reply, results = agent._complete_document_task(session, "确认", 0)
 
     assert calls == ["written"]
     assert results[0][1]["file_path"] == str(output_path)

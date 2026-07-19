@@ -10,7 +10,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 
-from apps.api.app.services.file_extractor import ALL_ALLOWED, IMAGE_EXTENSIONS
+from apps.api.app.services.file_extractor import ALL_ALLOWED
 from apps.api.app.services.file_store import get_file_store
 
 router = APIRouter()

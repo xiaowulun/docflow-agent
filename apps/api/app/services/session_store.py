@@ -11,7 +11,6 @@ from pathlib import Path
 
 from packages.schemas.conversation import Session
 
-
 _SESSIONS_DIR = Path("storage/sessions")
 
 
@@ -38,9 +37,7 @@ class SessionStore:
                 pass
 
     def _save(self, session: Session):
-        self._session_file(session.id).write_text(
-            session.model_dump_json(), encoding="utf-8"
-        )
+        self._session_file(session.id).write_text(session.model_dump_json(), encoding="utf-8")
 
     def create(self, session: Session) -> Session:
         with self._lock:

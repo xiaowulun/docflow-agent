@@ -1,8 +1,8 @@
 """Plan schema 测试"""
 
 from packages.schemas.plan import (
-    SlideContract,
     ContentPlan,
+    SlideContract,
 )
 
 

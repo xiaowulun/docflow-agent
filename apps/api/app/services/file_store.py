@@ -5,10 +5,8 @@
 """
 
 import json
-import shutil
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
 from uuid import uuid4
 
 from pydantic import BaseModel
@@ -18,6 +16,7 @@ from config import settings
 
 class FileRecord(BaseModel):
     """上传文件记录"""
+
     id: str
     filename: str
     original_name: str
@@ -25,7 +24,7 @@ class FileRecord(BaseModel):
     file_type: str  # image / document
     extension: str
     size_bytes: int
-    extracted_text: Optional[str] = None
+    extracted_text: str | None = None
     created_at: datetime = datetime.now()
 
 
@@ -61,7 +60,7 @@ class FileStore:
 
     def save_file(self, original_name: str, file_content: bytes) -> FileRecord:
         """保存上传文件"""
-        from apps.api.app.services.file_extractor import IMAGE_EXTENSIONS, DOCUMENT_EXTENSIONS
+        from apps.api.app.services.file_extractor import IMAGE_EXTENSIONS
 
         ext = Path(original_name).suffix.lower()
         file_id = uuid4().hex[:12]
@@ -78,6 +77,7 @@ class FileStore:
         extracted_text = None
         if file_type == "document":
             from apps.api.app.services.file_extractor import extract_text
+
             extracted_text = extract_text(file_path)
 
         record = FileRecord(
@@ -95,7 +95,7 @@ class FileStore:
         self._save_meta()
         return record
 
-    def get_file(self, file_id: str) -> Optional[FileRecord]:
+    def get_file(self, file_id: str) -> FileRecord | None:
         """获取文件记录"""
         return self.files.get(file_id)
 
@@ -121,7 +121,7 @@ class FileStore:
 
 
 # 全局单例
-_file_store: Optional[FileStore] = None
+_file_store: FileStore | None = None
 
 
 def get_file_store() -> FileStore:

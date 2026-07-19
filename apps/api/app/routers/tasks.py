@@ -8,7 +8,6 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from apps.api.app.services.task_service import get_task_service
-from packages.schemas.task import TaskStatus
 
 router = APIRouter()
 
@@ -45,9 +44,7 @@ async def get_task(task_id: str):
         "task_type": task.task_type.value,
         "error": task.error_message,
         "confirmation_request": (
-            task.confirmation_request.model_dump()
-            if task.confirmation_request
-            else None
+            task.confirmation_request.model_dump() if task.confirmation_request else None
         ),
     }
 

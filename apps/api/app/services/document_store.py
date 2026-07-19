@@ -10,7 +10,6 @@ from pathlib import Path
 
 from packages.schemas.document import Document
 
-
 _DOCUMENTS_FILE = Path("storage/documents.json")
 
 
@@ -37,9 +36,7 @@ class DocumentStore:
             self._documents = {}
 
     def _save_all(self) -> None:
-        payload = {
-            "documents": [doc.model_dump(mode="json") for doc in self._documents.values()]
-        }
+        payload = {"documents": [doc.model_dump(mode="json") for doc in self._documents.values()]}
         self._storage_path.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2),
             encoding="utf-8",
@@ -63,11 +60,7 @@ class DocumentStore:
 
     def list_by_session(self, session_id: str) -> list[Document]:
         with self._lock:
-            documents = [
-                doc
-                for doc in self._documents.values()
-                if doc.session_id == session_id
-            ]
+            documents = [doc for doc in self._documents.values() if doc.session_id == session_id]
         documents.sort(key=lambda d: d.updated_at, reverse=True)
         return documents
 

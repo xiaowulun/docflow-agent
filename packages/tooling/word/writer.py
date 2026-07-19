@@ -10,7 +10,6 @@ Word 文档写入工具
 """
 
 import re
-import shutil
 from pathlib import Path
 
 from docx import Document
@@ -45,7 +44,7 @@ def insert_text_by_anchor(path: str, anchor: str, text: str) -> dict:
     for para in doc.paragraphs:
         if anchor in para.text:
             # 找到锚点，在其后插入文本
-            run = para.add_run(f"\n{text}")
+            para.add_run(f"\n{text}")
             found = True
             break
 
@@ -152,8 +151,6 @@ def _set_paragraph_text(paragraph, new_text: str):
     # 保留第一个 run 的格式
     if paragraph.runs:
         first_run = paragraph.runs[0]
-        font = first_run.font
-
         # 清除所有 run
         for run in paragraph.runs[1:]:
             run.text = ""

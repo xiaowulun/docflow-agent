@@ -120,7 +120,11 @@ def generate_plan(
 {analysis.text_content[:2000] if analysis.text_content else "（无文本内容）"}
 
 文档结构：
-{json.dumps(analysis.structure, ensure_ascii=False, indent=2) if analysis.structure else "（无结构信息）"}
+{
+        json.dumps(analysis.structure, ensure_ascii=False, indent=2)
+        if analysis.structure
+        else "（无结构信息）"
+    }
 
 发现的锚点/字段：
 {analysis.anchors or analysis.fields_found or "（无）"}

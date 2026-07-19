@@ -103,4 +103,3 @@ class DocumentJob(BaseModel):
             raise ValueError("Artifacts may only be added while a document job is running")
         self.artifacts.append(artifact)
         self.updated_at = datetime.now()
-

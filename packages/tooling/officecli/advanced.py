@@ -4,6 +4,7 @@ OfficeCLI 高级命令封装
 补充 watch/mark/refresh/dump/add-part 等当前项目未直接暴露的命令，
 并提供一个受限的 office_command 透传入口，便于覆盖官方 CLI 的完整能力面。
 """
+
 from __future__ import annotations
 
 from typing import Any

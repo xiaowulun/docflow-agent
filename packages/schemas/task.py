@@ -3,7 +3,8 @@
 
 定义任务状态机和任务实体。
 状态流转：
-created -> analyzing -> planned -> awaiting_confirm -> executing -> verifying -> done / failed / rejected
+created -> analyzing -> planned -> awaiting_confirm -> executing -> verifying
+-> done / failed / rejected
 """
 
 from datetime import datetime

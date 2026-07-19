@@ -45,6 +45,7 @@ def _extract_txt(path: Path) -> str:
 def _extract_html(path: Path) -> str:
     """简单提取 HTML 文本（去掉标签）"""
     import re
+
     text = path.read_text(encoding="utf-8", errors="replace")
     text = re.sub(r"<script[^>]*>.*?</script>", "", text, flags=re.DOTALL)
     text = re.sub(r"<style[^>]*>.*?</style>", "", text, flags=re.DOTALL)
@@ -55,6 +56,7 @@ def _extract_html(path: Path) -> str:
 
 def _extract_docx(path: Path) -> str:
     from docx import Document
+
     doc = Document(str(path))
     paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
     return "\n".join(paragraphs)
@@ -64,29 +66,29 @@ def _extract_doc(path: Path) -> str:
     """提取旧版 .doc 文件（OLE2 格式）"""
     import subprocess
     import tempfile
-    
+
     # 使用 macOS 的 textutil 工具将 .doc 转换为 .txt
     try:
-        with tempfile.NamedTemporaryFile(suffix='.txt', delete=False) as tmp:
+        with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as tmp:
             tmp_path = tmp.name
-        
+
         # textutil 是 macOS 自带的文档转换工具
         result = subprocess.run(
-            ['textutil', '-convert', 'txt', '-output', tmp_path, str(path)],
+            ["textutil", "-convert", "txt", "-output", tmp_path, str(path)],
             capture_output=True,
             text=True,
-            timeout=30
+            timeout=30,
         )
-        
+
         if result.returncode == 0:
             # 读取转换后的文本文件
-            converted_text = Path(tmp_path).read_text(encoding='utf-8', errors='ignore')
+            converted_text = Path(tmp_path).read_text(encoding="utf-8", errors="ignore")
             Path(tmp_path).unlink()  # 删除临时文件
             return converted_text.strip()
         else:
             Path(tmp_path).unlink(missing_ok=True)
             return f"[textutil 转换失败: {result.stderr}]"
-    
+
     except FileNotFoundError:
         # textutil 不存在（非 macOS 系统）
         return "[系统不支持 .doc 文件提取，请安装 antiword 或转换为 .docx 格式]"
@@ -98,6 +100,7 @@ def _extract_doc(path: Path) -> str:
 
 def _extract_xlsx(path: Path) -> str:
     from openpyxl import load_workbook
+
     wb = load_workbook(str(path), read_only=True, data_only=True)
     lines = []
     for sheet_name in wb.sheetnames:
@@ -112,6 +115,7 @@ def _extract_xlsx(path: Path) -> str:
 
 def _extract_pdf(path: Path) -> str:
     import pdfplumber
+
     lines = []
     with pdfplumber.open(str(path)) as pdf:
         for i, page in enumerate(pdf.pages):
@@ -124,6 +128,7 @@ def _extract_pdf(path: Path) -> str:
 
 def _extract_pptx(path: Path) -> str:
     from pptx import Presentation
+
     prs = Presentation(str(path))
     lines = []
     for i, slide in enumerate(prs.slides):
@@ -140,7 +145,19 @@ def _extract_pptx(path: Path) -> str:
 # 文件类型分类
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
 DOCUMENT_EXTENSIONS = {
-    ".txt", ".md", ".csv", ".json", ".xml", ".html", ".htm",
-    ".docx", ".doc", ".xlsx", ".xls", ".pdf", ".pptx", ".ppt",
+    ".txt",
+    ".md",
+    ".csv",
+    ".json",
+    ".xml",
+    ".html",
+    ".htm",
+    ".docx",
+    ".doc",
+    ".xlsx",
+    ".xls",
+    ".pdf",
+    ".pptx",
+    ".ppt",
 }
 ALL_ALLOWED = IMAGE_EXTENSIONS | DOCUMENT_EXTENSIONS

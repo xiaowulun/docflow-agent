@@ -5,8 +5,6 @@ Word 文档读取工具
 使用 python-docx 库。
 """
 
-from pathlib import Path
-
 from docx import Document
 
 from packages.tooling.registry import ToolRegistry

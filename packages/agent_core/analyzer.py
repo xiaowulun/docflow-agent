@@ -11,8 +11,6 @@ Analyzer - 文件分析器
 不修改任何文件。
 """
 
-from pathlib import Path
-
 from packages.schemas.file import FileAnalysis, FileInfo, FileType
 from packages.tooling.registry import ToolRegistry
 

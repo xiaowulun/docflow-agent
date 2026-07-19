@@ -58,8 +58,10 @@ class SlideContract(BaseModel):
 
     page_number: int
     title: str
-    content_type: str = "section"  # "cover" | "section" | "data" | "comparison" | "process" | "case" | "conclusion"
-    required_elements: list[str] = Field(default_factory=list)  # 必须包含的元素类型：["指标", "案例", "机制"]
+    content_type: str = (
+        "section"  # cover | section | data | comparison | process | case | conclusion
+    )
+    required_elements: list[str] = Field(default_factory=list)  # 必须包含的元素类型
     min_effective_info: int = 3  # 最少有效信息条数
     key_points: list[str] = Field(default_factory=list)  # 关键要点
     data_requirements: list[str] = Field(default_factory=list)  # 数据需求
@@ -87,7 +89,9 @@ class SlideContract(BaseModel):
             effective_info_count += 1
 
         if effective_info_count < self.min_effective_info:
-            issues.append(f"有效信息不足（当前{effective_info_count}条，要求{self.min_effective_info}条）")
+            issues.append(
+                f"有效信息不足（当前{effective_info_count}条，要求{self.min_effective_info}条）"
+            )
 
         # 检查必需元素
         for element in self.required_elements:
@@ -95,7 +99,9 @@ class SlideContract(BaseModel):
                 issues.append("缺少指标数据")
             elif element == "案例" and not any(kw in content_str for kw in ["案例", "例如"]):
                 issues.append("缺少具体案例")
-            elif element == "机制" and not any(kw in content_str for kw in ["机制", "原理", "流程"]):
+            elif element == "机制" and not any(
+                kw in content_str for kw in ["机制", "原理", "流程"]
+            ):
                 issues.append("缺少机制说明")
 
         return issues

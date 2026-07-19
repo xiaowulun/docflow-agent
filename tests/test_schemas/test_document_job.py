@@ -44,4 +44,3 @@ def test_document_job_rejects_writes_before_confirmation():
 
     with pytest.raises(ValueError, match="Invalid document job transition"):
         job.transition(DocumentJobStatus.GENERATING)
-

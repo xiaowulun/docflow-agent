@@ -60,11 +60,13 @@ class FeishuBotService:
         self._session_store = get_session_store()
         self._feishu_session_store = get_feishu_session_store()
         self._agent = ConversationAgent()
-        self._client = lark.Client.builder() \
-            .app_id(settings.feishu_app_id) \
-            .app_secret(settings.feishu_app_secret) \
-            .log_level(self._parse_log_level(settings.feishu_log_level)) \
+        self._client = (
+            lark.Client.builder()
+            .app_id(settings.feishu_app_id)
+            .app_secret(settings.feishu_app_secret)
+            .log_level(self._parse_log_level(settings.feishu_log_level))
             .build()
+        )
         self._ws_client: lark.ws.Client | None = None
 
     @property
@@ -253,12 +255,7 @@ class FeishuBotService:
             .uuid(uuid4().hex)
             .build()
         )
-        request = (
-            ReplyMessageRequest.builder()
-            .message_id(message_id)
-            .request_body(body)
-            .build()
-        )
+        request = ReplyMessageRequest.builder().message_id(message_id).request_body(body).build()
         response = self._client.im.v1.message.reply(request)
         if not lark.BaseResponse.success(response):
             code = getattr(response, "code", "unknown")
@@ -279,11 +276,7 @@ class FeishuBotService:
     def _is_duplicate(self, event_id: str) -> bool:
         now = time.time()
         with self._recent_lock:
-            expired = [
-                key
-                for key, ts in self._recent_event_ids.items()
-                if now - ts > 600
-            ]
+            expired = [key for key, ts in self._recent_event_ids.items() if now - ts > 600]
             for key in expired:
                 self._recent_event_ids.pop(key, None)
 
