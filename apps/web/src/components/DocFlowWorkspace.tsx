@@ -40,7 +40,8 @@ export default function DocFlowWorkspace() {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [session, setSession] = useState<SessionDetail | null>(null);
-  const [liveTask, setLiveTask] = useState<TaskEvent | null>(null);
+  const [roundTask, setRoundTask] = useState<TaskEvent | null>(null);
+  const [isSending, setIsSending] = useState(false);
   const [loading, setLoading] = useState(true);
 
   const refreshSessions = async (preferredId?: string) => {
@@ -51,11 +52,10 @@ export default function DocFlowWorkspace() {
     return next;
   };
 
-  const refreshSession = async (id: string) => {
+  const refreshSession = async (id: string, { restoreTask = true } = {}) => {
     const detail = await getSession(id);
     setSession(detail);
-    const task = detail.tasks?.[0] || null;
-    if (task) setLiveTask(task);
+    if (restoreTask) setRoundTask(detail.tasks?.[0] || null);
   };
 
   useEffect(() => {
@@ -67,9 +67,11 @@ export default function DocFlowWorkspace() {
   useEffect(() => {
     if (!activeId) {
       setSession(null);
+      setIsSending(false);
       return;
     }
-    setLiveTask(null);
+    setRoundTask(null);
+    setIsSending(false);
     refreshSession(activeId).catch(() => setSession(null));
   }, [activeId]);
 
@@ -84,19 +86,23 @@ export default function DocFlowWorkspace() {
     onToolEvent: (text: string) => void,
   ) => {
     if (!activeId) return;
+    // 后端 router 是意图的唯一权威。本轮先隐藏历史任务，仅在收到 task_event 时点亮任务 UI。
+    setRoundTask(null);
     let accumulated = "";
     for await (const event of sendMessageStream(activeId, content)) {
       if (event.type === "text") {
         accumulated += event.payload.content;
         onStreamText(accumulated);
       } else if (event.type === "tool_call") {
-        onToolEvent(`调用工具：${event.payload.tools.join("、") || "未知工具"}`);
+        const isSearching = event.payload.tools.includes("web_search");
+        onToolEvent(isSearching ? "正在检索公开资料…" : `调用工具：${event.payload.tools.join("、") || "未知工具"}`);
       } else if (event.type === "tool_result") {
-        onToolEvent(`工具已返回：${event.payload.name || "未知工具"}`);
+        onToolEvent(event.payload.name === "web_search" ? "检索完成，正在整理回复。" : `工具已返回：${event.payload.name || "未知工具"}`);
       } else if (event.type === "task_event") {
-        setLiveTask(event.payload);
+        setRoundTask(event.payload);
       } else if (event.type === "done") {
-        await refreshSession(activeId);
+        // 当前轮是否显示任务只由本次流决定，不能在纯聊天完成时从历史任务重新点亮。
+        await refreshSession(activeId, { restoreTask: false });
         await refreshSessions(activeId);
       } else if (event.type === "error") {
         throw new Error(event.payload.error_detail);
@@ -115,9 +121,14 @@ export default function DocFlowWorkspace() {
         onCreate={createNewSession}
       />
       <section className="df-main">
-        <WorkspaceHeader session={session} task={liveTask} />
+        <WorkspaceHeader session={session} task={roundTask} isConversationActive={isSending} />
         <div className="df-workspace-grid">
-          <ConversationPanel session={session} task={liveTask} onSend={handleSend} />
+          <ConversationPanel
+            session={session}
+            task={roundTask}
+            onSend={handleSend}
+            onSendingChange={setIsSending}
+          />
           <aside className="df-preview-pane">
             <QualityPanel />
             <ArtifactPreview session={session} />
@@ -181,12 +192,23 @@ export function DocumentLibrary({
   );
 }
 
-export function WorkspaceHeader({ session, task }: { session: SessionDetail | null; task: TaskEvent | null }) {
-  const label = task ? STATUS_LABEL[task.status] || task.status : "准备就绪";
+export function WorkspaceHeader({
+  session,
+  task,
+  isConversationActive,
+}: {
+  session: SessionDetail | null;
+  task: TaskEvent | null;
+  isConversationActive: boolean;
+}) {
   return (
     <header className="df-header">
-      <div className="df-crumb"><span>工作台 / 文档任务</span><strong>{session?.title || "选择一个会话"}</strong></div>
-      <span className={`df-status df-status-${task?.status || "idle"}`}><i />{label}</span>
+      <div className="df-crumb"><span>工作台 / {task ? "文档任务" : "对话"}</span><strong>{session?.title || "选择一个会话"}</strong></div>
+      {task ? (
+        <span className={`df-status df-status-${task.status}`}><i />{STATUS_LABEL[task.status] || task.status}</span>
+      ) : (
+        <span className="df-presence">{isConversationActive ? "对话中" : "准备就绪"}</span>
+      )}
     </header>
   );
 }
@@ -195,6 +217,7 @@ export function ConversationPanel({
   session,
   task,
   onSend,
+  onSendingChange,
 }: {
   session: SessionDetail | null;
   task: TaskEvent | null;
@@ -203,6 +226,7 @@ export function ConversationPanel({
     onText: (text: string) => void,
     onToolEvent: (text: string) => void,
   ) => Promise<void>;
+  onSendingChange: (isSending: boolean) => void;
 }) {
   const [draft, setDraft] = useState("");
   const [streaming, setStreaming] = useState("");
@@ -210,7 +234,14 @@ export function ConversationPanel({
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   const composing = useRef(false);
+  const scrollRef = useRef<HTMLDivElement>(null);
   const messages = useMemo(() => session?.messages.filter((message) => message.role !== "tool") || [], [session]);
+
+  // 新消息、流式增量或工具提示变化时，自动滚动到会话底部，保证实时可见。
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [messages, streaming, toolEvents, sending]);
 
   const submit = async () => {
     const content = draft.trim();
@@ -220,12 +251,17 @@ export function ConversationPanel({
     setToolEvents([]);
     setError("");
     setSending(true);
+    onSendingChange(true);
     try {
       await onSend(content, setStreaming, (event) => setToolEvents((items) => [...items, event]));
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "消息发送失败");
     } finally {
+      // 流结束后清空临时流式气泡与工具提示，交回给持久化消息渲染，避免同一条回复重复出现。
+      setStreaming("");
+      setToolEvents([]);
       setSending(false);
+      onSendingChange(false);
     }
   };
 
@@ -234,10 +270,14 @@ export function ConversationPanel({
   }
   return (
     <section className="df-conversation">
-      <div className="df-conversation-content">
-        <div className="df-kicker">DOCUMENT BRIEF</div>
-        <h1>{session.title || "新的文档任务"}</h1>
-        <p className="df-intro">通过对话整理资料、制定计划，并在确认后生成可交付的 Office 文档。</p>
+      <div className="df-conversation-content" ref={scrollRef}>
+        <div className="df-kicker">{task ? "DOCUMENT BRIEF" : "CONVERSATION"}</div>
+        <h1>{session.title || (task ? "新的文档任务" : "开始对话")}</h1>
+        <p className="df-intro">
+          {task
+            ? "通过对话整理资料、制定计划，并在确认后生成可交付的 Office 文档。"
+            : "直接提问或讨论想法；需要制作 Office 文档时，系统会自动进入受控任务流。"}
+        </p>
         <div className="df-message-list">
           {messages.map((message, index) => (
             <article key={`${message.role}-${index}`} className={`df-message df-message-${message.role}`}>
@@ -279,8 +319,19 @@ export function TaskTrace({ task }: { task: TaskEvent | null }) {
 }
 
 export function PlanCard({ task }: { task: TaskEvent | null }) {
-  if (!task?.confirmation_request) return null;
-  return <section className="df-plan-card"><small>计划已准备</small><strong>{task.plan_display || "已生成文档执行计划"}</strong><p>确认、澄清与执行交互将在后续里程碑接入；当前显示真实任务状态。</p></section>;
+  if (!task) return null;
+  const waitingForConfirmation = Boolean(task.confirmation_request);
+  return (
+    <section className="df-plan-card">
+      <small>{waitingForConfirmation ? "计划已准备" : "文档任务已启动"}</small>
+      <strong>{task.plan_display || "正在编排文档执行计划"}</strong>
+      <p>
+        {waitingForConfirmation
+          ? "确认、澄清与执行交互将在后续里程碑接入；当前显示真实任务状态。"
+          : "任务状态将随服务端事件持续更新。"}
+      </p>
+    </section>
+  );
 }
 
 export function QualityPanel() {
