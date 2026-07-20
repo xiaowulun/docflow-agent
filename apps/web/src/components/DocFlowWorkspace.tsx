@@ -19,9 +19,13 @@ import {
   createSession,
   downloadSessionContent,
   getSession,
+  getSessionContentPreview,
   listSessions,
   sendMessageStream,
+  submitTaskFeedback,
+  uploadFile,
   type SessionDetail,
+  type SessionContent,
   type SessionSummary,
   type TaskEvent,
 } from "@/lib/chatApi";
@@ -86,6 +90,7 @@ export default function DocFlowWorkspace() {
 
   const handleSend = async (
     content: string,
+    fileIds: string[],
     onStreamText: (text: string) => void,
     onToolEvent: (text: string) => void,
   ) => {
@@ -93,7 +98,7 @@ export default function DocFlowWorkspace() {
     // 后端 router 是意图的唯一权威。本轮先隐藏历史任务，仅在收到 task_event 时点亮任务 UI。
     setRoundTask(null);
     let accumulated = "";
-    for await (const event of sendMessageStream(activeId, content)) {
+    try { for await (const event of sendMessageStream(activeId, content, fileIds)) {
       if (event.type === "text") {
         accumulated += event.payload.content;
         onStreamText(accumulated);
@@ -111,10 +116,10 @@ export default function DocFlowWorkspace() {
       } else if (event.type === "error") {
         throw new Error(event.payload.error_detail);
       }
-    }
+    } } catch (error) { await refreshSession(activeId, { restoreTask: false }); throw error; }
   };
 
-  const handleAmbiguityResolution = async (
+  const handleTaskConfirmation = async (
     taskId: string,
     confirmed: boolean,
     userInput: string,
@@ -164,13 +169,14 @@ export default function DocFlowWorkspace() {
             session={session}
             task={roundTask}
             onSend={handleSend}
-            onResolveAmbiguity={handleAmbiguityResolution}
+            onConfirmTask={handleTaskConfirmation}
             onSendingChange={setIsSending}
             isResolvingTask={isResolvingTask}
           />
           <aside className="df-preview-pane">
-            <QualityPanel />
-            <ArtifactPreview session={session} />
+            <QualityPanel task={roundTask} />
+            <ArtifactPreview session={session} task={roundTask} />
+            <TaskFeedbackPanel sessionId={session?.id} task={roundTask} />
           </aside>
         </div>
       </section>
@@ -256,7 +262,7 @@ export function ConversationPanel({
   session,
   task,
   onSend,
-  onResolveAmbiguity,
+  onConfirmTask,
   onSendingChange,
   isResolvingTask,
 }: {
@@ -264,10 +270,11 @@ export function ConversationPanel({
   task: TaskEvent | null;
   onSend: (
     content: string,
+    fileIds: string[],
     onText: (text: string) => void,
     onToolEvent: (text: string) => void,
   ) => Promise<void>;
-  onResolveAmbiguity: (
+  onConfirmTask: (
     taskId: string,
     confirmed: boolean,
     userInput: string,
@@ -282,6 +289,8 @@ export function ConversationPanel({
   const [toolEvents, setToolEvents] = useState<string[]>([]);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
+  const [attachments, setAttachments] = useState<{ id: string; filename: string }[]>([]);
+  const [uploading, setUploading] = useState(false);
   const composing = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const messages = useMemo(() => session?.messages.filter((message) => message.role !== "tool") || [], [session]);
@@ -302,7 +311,8 @@ export function ConversationPanel({
     setSending(true);
     onSendingChange(true);
     try {
-      await onSend(content, setStreaming, (event) => setToolEvents((items) => [...items, event]));
+      await onSend(content, attachments.map((item) => item.id), setStreaming, (event) => setToolEvents((items) => [...items, event]));
+      setAttachments([]);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "消息发送失败");
     } finally {
@@ -341,7 +351,7 @@ export function ConversationPanel({
         <TaskTrace task={task} />
         <PlanCard
           task={task}
-          onResolveAmbiguity={onResolveAmbiguity}
+          onConfirmTask={onConfirmTask}
           onText={setStreaming}
           onToolEvent={(event) => setToolEvents((items) => [...items, event])}
         />
@@ -354,6 +364,10 @@ export function ConversationPanel({
         onCompositionChange={(value) => { composing.current = value; }}
         isComposing={() => composing.current}
         disabled={sending || isResolvingTask}
+        attachments={attachments}
+        uploading={uploading}
+        onAttach={async (file) => { setUploading(true); try { const uploaded = await uploadFile(file); setAttachments((items) => [...items, { id: uploaded.id, filename: uploaded.filename }]); } catch (reason) { setError(reason instanceof Error ? reason.message : "附件上传失败"); } finally { setUploading(false); } }}
+        onRemoveAttachment={(id) => setAttachments((items) => items.filter((item) => item.id !== id))}
       />
     </section>
   );
@@ -368,18 +382,19 @@ export function TaskTrace({ task }: { task: TaskEvent | null }) {
       <ol>
         {steps.length ? steps.map((step, index) => <li key={`${step.label}-${index}`} className={`is-${step.status}`}><i /><span>{step.label}</span></li>) : <li className="is-active"><i /><span>任务已创建，正在等待后续状态。</span></li>}
       </ol>
+      {task.status === "failed" && (task.error_detail || task.error) ? <p className="df-error">{task.error_detail || task.error}</p> : null}
     </section>
   );
 }
 
 export function PlanCard({
   task,
-  onResolveAmbiguity,
+  onConfirmTask,
   onText,
   onToolEvent,
 }: {
   task: TaskEvent | null;
-  onResolveAmbiguity: (
+  onConfirmTask: (
     taskId: string,
     confirmed: boolean,
     userInput: string,
@@ -395,11 +410,14 @@ export function PlanCard({
       <ClarificationCard
         key={task.confirmation_request.request_id}
         task={task}
-        onResolve={onResolveAmbiguity}
+        onResolve={onConfirmTask}
         onText={onText}
         onToolEvent={onToolEvent}
       />
     );
+  }
+  if (task.confirmation_request?.kind === "plan_review") {
+    return <PlanReviewCard key={task.confirmation_request.request_id} task={task} onConfirm={onConfirmTask} onText={onText} onToolEvent={onToolEvent} />;
   }
   const waitingForConfirmation = Boolean(task.confirmation_request);
   return (
@@ -480,33 +498,71 @@ export function ClarificationCard({
   );
 }
 
-export function QualityPanel() {
-  return <section className="df-quality"><span><i />质量检查</span><p>校验明细将在 M4 接入。</p></section>;
+export function PlanReviewCard({ task, onConfirm, onText, onToolEvent }: {
+  task: TaskEvent;
+  onConfirm: (taskId: string, confirmed: boolean, userInput: string, onText: (text: string) => void, onToolEvent: (text: string) => void) => Promise<void>;
+  onText: (text: string) => void;
+  onToolEvent: (text: string) => void;
+}) {
+  const request = task.confirmation_request;
+  const [revision, setRevision] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  if (!request || request.kind !== "plan_review") return null;
+  const actions = Array.isArray(request.details.actions) ? request.details.actions.filter((item): item is string => typeof item === "string") : [];
+  const uncertainties = Array.isArray(request.details.uncertainties) ? request.details.uncertainties.filter((item): item is string => typeof item === "string") : [];
+  const submit = async (confirmed: boolean, input = "") => {
+    setSubmitting(true);
+    try { await onConfirm(task.task_id, confirmed, input, onText, onToolEvent); } catch { setSubmitting(false); }
+  };
+  return <section className="df-plan-card df-plan-review"><small>执行计划待确认</small><strong>{request.message}</strong>
+    {actions.length ? <ol>{actions.map((action, index) => <li key={`${action}-${index}`}>{action}</li>)}</ol> : null}
+    {uncertainties.length ? <div className="df-plan-uncertainties"><b>需确认的事项</b><ul>{uncertainties.map((item, index) => <li key={`${item}-${index}`}>{item}</li>)}</ul></div> : null}
+    {submitting ? <p className="df-clarification-pending"><LoaderCircle size={14} className="df-spin" />正在更新任务…</p> : <><textarea value={revision} onChange={(event) => setRevision(event.target.value)} placeholder="需要调整时，填写修订意见" /><div className="df-clarification-actions"><button type="button" onClick={() => void submit(true)}>确认并生成</button><button type="button" className="is-secondary" onClick={() => void submit(false)}>放弃任务</button><button type="button" className="is-secondary" disabled={!revision.trim()} onClick={() => void submit(true, revision.trim())}>按意见修订</button></div></>}
+  </section>;
 }
 
-export function ArtifactPreview({ session }: { session: SessionDetail | null }) {
+export function QualityPanel({ task }: { task: TaskEvent | null }) {
+  const verification = task?.result?.verification;
+  if (!verification) return <section className="df-quality"><span><i />质量检查</span><p>等待校验结果。</p></section>;
+  return <section className={`df-quality df-quality-${verification.passed ? "passed" : "failed"}`}><span><i />{verification.passed ? "校验通过" : "校验未通过"}</span><div className="df-check-list">{verification.checks.map((check) => <p key={check.name} className={check.passed ? "is-passed" : "is-failed"}><b>{check.passed ? "通过" : "失败"}</b><span>{check.name}</span><em>{check.detail}</em></p>)}</div></section>;
+}
+
+export function ArtifactPreview({ session, task }: { session: SessionDetail | null; task: TaskEvent | null }) {
   const files = (session?.contents || []).filter((item) => item.is_saved && item.file_path);
+  const isAuditOnly = task?.status === "failed" || task?.result?.verification?.passed === false;
   return (
     <section className="df-artifact">
       <div className="df-artifact-eyebrow">ARTIFACT PREVIEW</div>
-      {files.length ? files.map((file) => (
-        <article key={file.id} className="df-file-card">
-          <FileText size={30} />
-          <div><small>{file.output_format?.toUpperCase() || "FILE"}</small><strong>{file.title}</strong></div>
-          <button onClick={() => session && downloadSessionContent(session.id, file.id)} aria-label={`下载 ${file.title}`}><FileDown size={17} /></button>
-        </article>
-      )) : <div className="df-preview-placeholder"><Wrench size={24} /><p>生成后的文件会显示在这里，可直接下载。</p></div>}
+      {files.length && session ? files.map((file) => <ArtifactFilePreview key={file.id} sessionId={session.id} file={file} auditOnly={isAuditOnly} />) : <div className="df-preview-placeholder"><Wrench size={24} /><p>生成后的文件会显示在这里，可直接下载。</p></div>}
     </section>
   );
 }
 
-export function Composer({ value, onChange, onSubmit, onCompositionChange, isComposing, disabled }: {
+function ArtifactFilePreview({ sessionId, file, auditOnly }: { sessionId: string; file: SessionContent; auditOnly: boolean }) {
+  const [pages, setPages] = useState<string[]>([]); const [page, setPage] = useState(0); const [error, setError] = useState("");
+  const previewable = ["docx", "pptx"].includes(file.output_format.toLowerCase());
+  useEffect(() => { if (!previewable) return; let alive = true; getSessionContentPreview(sessionId, file.id).then((result) => { if (alive) setPages(result.pages); }).catch((reason) => { if (alive) setError(reason instanceof Error ? reason.message : "预览生成失败"); }); return () => { alive = false; }; }, [file.id, previewable, sessionId]);
+  return <article className="df-file-card df-artifact-card">{pages.length ? <><img src={pages[page]} alt={`${file.title} 第 ${page + 1} 页预览`} /><div className="df-preview-pages"><span>{page + 1} / {pages.length}</span>{pages.length > 1 ? <span><button disabled={page === 0} onClick={() => setPage(page - 1)}>上一页</button><button disabled={page === pages.length - 1} onClick={() => setPage(page + 1)}>下一页</button></span> : null}</div></> : <FileText size={30} />}<div><small>{auditOnly ? "未通过校验，仅供审计" : file.output_format?.toUpperCase() || "FILE"}</small><strong>{file.title}</strong>{previewable && !pages.length ? <em>{error ? `预览不可用：${error}` : "正在生成预览…"}</em> : null}</div><button onClick={() => downloadSessionContent(sessionId, file.id)} aria-label={`下载 ${file.title}`}><FileDown size={17} /></button></article>;
+}
+
+export function Composer({ value, onChange, onSubmit, onCompositionChange, isComposing, disabled, attachments, uploading, onAttach, onRemoveAttachment }: {
   value: string;
   onChange: (value: string) => void;
   onSubmit: () => void;
   onCompositionChange: (value: boolean) => void;
   isComposing: () => boolean;
   disabled: boolean;
+  attachments: { id: string; filename: string }[];
+  uploading: boolean;
+  onAttach: (file: File) => Promise<void>;
+  onRemoveAttachment: (id: string) => void;
 }) {
-  return <div className="df-composer"><textarea value={value} disabled={disabled} onChange={(e) => onChange(e.target.value)} onCompositionStart={() => onCompositionChange(true)} onCompositionEnd={() => onCompositionChange(false)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !isComposing() && !(event.nativeEvent as KeyboardEvent).isComposing) { event.preventDefault(); onSubmit(); } }} placeholder="补充要求，或直接开始新的文档任务…" /><button disabled={disabled || !value.trim()} onClick={onSubmit} aria-label="发送"><Send size={17} /></button></div>;
+  return <div className="df-composer">{attachments.map((item) => <span className="df-attachment" key={item.id}>{item.filename}<button onClick={() => onRemoveAttachment(item.id)} aria-label={`移除 ${item.filename}`}>×</button></span>)}<label className="df-attach">{uploading ? "上传中…" : "附件"}<input type="file" disabled={disabled || uploading} onChange={(event) => { const file = event.target.files?.[0]; if (file) void onAttach(file); event.currentTarget.value = ""; }} /></label><textarea value={value} disabled={disabled} onChange={(e) => onChange(e.target.value)} onCompositionStart={() => onCompositionChange(true)} onCompositionEnd={() => onCompositionChange(false)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !isComposing() && !(event.nativeEvent as KeyboardEvent).isComposing) { event.preventDefault(); onSubmit(); } }} placeholder="补充要求，或直接开始新的文档任务…" /><button disabled={disabled || !value.trim()} onClick={onSubmit} aria-label="发送"><Send size={17} /></button></div>;
+}
+
+function TaskFeedbackPanel({ sessionId, task }: { sessionId?: string; task: TaskEvent | null }) {
+  const [status, setStatus] = useState(""); const [sending, setSending] = useState(false); const [comment, setComment] = useState("");
+  if (!sessionId || !task || !["done", "failed"].includes(task.status)) return null;
+  const submit = async (category: "helpful" | "inaccurate" | "formatting") => { setSending(true); try { await submitTaskFeedback(sessionId, task.task_id, category, comment); setStatus("反馈已提交"); } catch { setStatus("提交失败，请重试"); } finally { setSending(false); } };
+  return <section className="df-feedback"><small>这次结果如何？</small><textarea value={comment} disabled={sending || Boolean(status)} onChange={(event) => setComment(event.target.value)} placeholder="可选：补充具体意见" /><div><button disabled={sending || Boolean(status)} onClick={() => void submit("helpful")}>有帮助</button><button disabled={sending || Boolean(status)} onClick={() => void submit("inaccurate")}>内容不准确</button><button disabled={sending || Boolean(status)} onClick={() => void submit("formatting")}>格式有问题</button></div>{status ? <p>{status}</p> : null}</section>;
 }

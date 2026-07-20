@@ -239,6 +239,11 @@ export function downloadSessionContent(sessionId: string, contentId: string): vo
   );
 }
 
+export interface ArtifactPreviewManifest { page_count: number; pages: string[]; }
+export function getSessionContentPreview(sessionId: string, contentId: string): Promise<ArtifactPreviewManifest> {
+  return request<ArtifactPreviewManifest>(`${API_BASE}/chat/sessions/${sessionId}/contents/${contentId}/preview`);
+}
+
 /** 删除会话 */
 export function deleteSession(id: string): Promise<void> {
   return request<void>(`${API_BASE}/chat/sessions/${id}`, {
@@ -368,6 +373,7 @@ async function* consumeSSE(response: Response): AsyncGenerator<StreamEvent> {
   const decoder = new TextDecoder();
   let buffer = "";
   let lastSequence = 0;
+  let receivedTerminalEvent = false;
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
@@ -384,12 +390,16 @@ async function* consumeSSE(response: Response): AsyncGenerator<StreamEvent> {
             console.warn("SSE sequence 不连续，等待后续重连补发", { lastSequence, decoded });
           }
           lastSequence = decoded.sequence;
+          if (decoded.type === "done" || decoded.type === "error") receivedTerminalEvent = true;
           yield decoded;
         } catch (error) {
           console.warn("SSE 解析失败", error);
         }
       }
     }
+  }
+  if (!receivedTerminalEvent) {
+    throw new Error("SSE 流中断；后端未支持按 sequence 补发，将刷新会话快照恢复状态");
   }
 }
 

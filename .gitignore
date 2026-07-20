@@ -18,6 +18,7 @@ build/
 
 # 上传的文件
 storage/files/uploads/*
+storage/files/previews/
 storage/files/outputs/*
 !*/.gitkeep
 

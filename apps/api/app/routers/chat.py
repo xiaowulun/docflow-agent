@@ -14,6 +14,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
+from apps.api.app.services.artifact_preview import ArtifactPreviewService, PreviewError
 from apps.api.app.services.document_store import get_document_store
 from apps.api.app.services.file_store import get_file_store
 from apps.api.app.services.session_store import get_session_store
@@ -148,6 +149,46 @@ async def download_session_content(session_id: str, content_id: str):
         filename=file_path.name,
         media_type="application/octet-stream",
     )
+
+
+def _preview_content(session_id: str, content_id: str):
+    session = get_session_store().get(session_id)
+    content = get_document_store().get(content_id)
+    if (
+        session is None
+        or content is None
+        or content.session_id != session_id
+        or not content.file_path
+    ):
+        raise HTTPException(status_code=404, detail="结果文件不存在")
+    return content
+
+
+@router.get("/sessions/{session_id}/contents/{content_id}/preview")
+async def preview_session_content(session_id: str, content_id: str):
+    """返回会话内 docx/pptx 产物的只读页图地址。"""
+    content = _preview_content(session_id, content_id)
+    try:
+        pages = ArtifactPreviewService().pages_for(content.file_path)
+    except PreviewError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    base = f"/api/chat/sessions/{session_id}/contents/{content_id}/preview/pages"
+    return {
+        "page_count": len(pages),
+        "pages": [f"{base}/{index}" for index in range(1, len(pages) + 1)],
+    }
+
+
+@router.get("/sessions/{session_id}/contents/{content_id}/preview/pages/{page}")
+async def preview_session_content_page(session_id: str, content_id: str, page: int):
+    content = _preview_content(session_id, content_id)
+    try:
+        pages = ArtifactPreviewService().pages_for(content.file_path)
+    except PreviewError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    if page < 1 or page > len(pages):
+        raise HTTPException(status_code=404, detail="预览页不存在")
+    return FileResponse(pages[page - 1], media_type="image/png")
 
 
 @router.delete("/sessions/{session_id}")
