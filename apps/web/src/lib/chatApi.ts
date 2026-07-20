@@ -134,6 +134,7 @@ export interface TaskOutputTarget {
 export interface TaskEvent {
   task_id: string;
   status: string;
+  plan_version?: number;
   task_type?: string;
   runtime_mode?: string;
   execution_path?: string;
@@ -296,45 +297,99 @@ export async function uploadFile(file: File): Promise<{
   }
 }
 
-/** 流式事件类型 */
+/** 后端 `packages/schemas/sse.py` 的两层 SSE envelope。 */
 export type StreamEvent =
-  | { type: "text"; content: string }
-  | { type: "tool_call"; tools: string[] }
-  | { type: "tool_result"; name: string; result: any }
-  | { type: "task_event"; task: TaskEvent }
-  | { type: "done" }
-  | { type: "error"; message: string };
+  | { type: "text"; event_id: string; sequence: number; payload: { content: string } }
+  | { type: "tool_call"; event_id: string; sequence: number; payload: { tools: string[] } }
+  | {
+      type: "tool_result";
+      event_id: string;
+      sequence: number;
+      payload: { name: string; result: unknown };
+    }
+  | { type: "task_event"; event_id: string; sequence: number; payload: TaskEvent }
+  | { type: "done"; event_id: string; sequence: number; payload: Record<string, never> }
+  | {
+      type: "error";
+      event_id: string;
+      sequence: number;
+      payload: { error: string; error_detail: string };
+    };
 
-type StreamEnvelope = {
+type RawStreamEnvelope = {
   type: StreamEvent["type"];
+  event_id: string;
+  sequence: number;
   payload: Record<string, unknown>;
 };
 
 function decodeStreamEvent(data: string): StreamEvent {
-  const envelope = JSON.parse(data) as StreamEnvelope;
+  const envelope = JSON.parse(data) as RawStreamEnvelope;
+  if (!envelope.event_id || !Number.isInteger(envelope.sequence) || envelope.sequence < 1) {
+    throw new Error("SSE envelope 缺少有效 event_id 或 sequence");
+  }
   const payload = envelope.payload || {};
   switch (envelope.type) {
     case "text":
-      return { type: "text", content: String(payload.content || "") };
+      return { ...envelope, type: "text", payload: { content: String(payload.content || "") } };
     case "tool_call":
-      return { type: "tool_call", tools: (payload.tools || []) as string[] };
+      return {
+        ...envelope,
+        type: "tool_call",
+        payload: { tools: Array.isArray(payload.tools) ? (payload.tools as string[]) : [] },
+      };
     case "tool_result":
       return {
+        ...envelope,
         type: "tool_result",
-        name: String(payload.name || ""),
-        result: payload.result,
+        payload: { name: String(payload.name || ""), result: payload.result },
       };
     case "task_event":
-      return { type: "task_event", task: payload as unknown as TaskEvent };
+      if (!payload.task_id || !payload.status) throw new Error("task_event payload 缺少任务状态");
+      return { ...envelope, type: "task_event", payload: payload as unknown as TaskEvent };
     case "error":
+      if (!payload.error || !payload.error_detail) throw new Error("error payload 缺少诊断信息");
       return {
+        ...envelope,
         type: "error",
-        message: String(payload.error_detail || payload.error || "流式请求失败"),
+        payload: { error: String(payload.error), error_detail: String(payload.error_detail) },
       };
     case "done":
-      return { type: "done" };
+      return { ...envelope, type: "done", payload: {} };
     default:
       throw new Error(`未知 SSE 事件类型: ${envelope.type}`);
+  }
+}
+
+async function* consumeSSE(response: Response): AsyncGenerator<StreamEvent> {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("无法读取响应流");
+
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let lastSequence = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const events = buffer.split("\n\n");
+    buffer = events.pop() || "";
+    for (const event of events) {
+      for (const line of event.split("\n")) {
+        if (!line.startsWith("data: ")) continue;
+        try {
+          const decoded = decodeStreamEvent(line.slice(6));
+          if (decoded.sequence <= lastSequence) continue;
+          if (lastSequence && decoded.sequence !== lastSequence + 1) {
+            console.warn("SSE sequence 不连续，等待后续重连补发", { lastSequence, decoded });
+          }
+          lastSequence = decoded.sequence;
+          yield decoded;
+        } catch (error) {
+          console.warn("SSE 解析失败", error);
+        }
+      }
+    }
   }
 }
 
@@ -357,38 +412,7 @@ export async function* sendMessageStream(
     throw new Error(text || `请求失败 (${res.status})`);
   }
 
-  const reader = res.body?.getReader();
-  if (!reader) throw new Error("无法读取响应流");
-
-  const decoder = new TextDecoder();
-  let buffer = "";
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-
-    buffer += decoder.decode(value, { stream: true });
-    
-    // 按 SSE 格式分割（每个事件以 \n\n 结束）
-    const events = buffer.split("\n\n");
-    buffer = events.pop() || "";
-
-    for (const event of events) {
-      const lines = event.split("\n");
-      for (const line of lines) {
-        if (line.startsWith("data: ")) {
-          const data = line.slice(6);
-          if (data.trim()) {
-            try {
-              yield decodeStreamEvent(data);
-            } catch (e) {
-              console.warn("SSE 解析失败:", data, e);
-            }
-          }
-        }
-      }
-    }
-  }
+  yield* consumeSSE(res);
 }
 
 export function confirmSessionTask(
@@ -465,36 +489,5 @@ export async function* confirmSessionTaskStream(
     throw new Error(text || `请求失败 (${res.status})`);
   }
 
-  const reader = res.body?.getReader();
-  if (!reader) throw new Error("无法读取响应流");
-
-  const decoder = new TextDecoder();
-  let buffer = "";
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-
-    buffer += decoder.decode(value, { stream: true });
-
-    // 按 SSE 格式分割（每个事件以 \n\n 结束）
-    const events = buffer.split("\n\n");
-    buffer = events.pop() || "";
-
-    for (const event of events) {
-      const lines = event.split("\n");
-      for (const line of lines) {
-        if (line.startsWith("data: ")) {
-          const data = line.slice(6);
-          if (data.trim()) {
-            try {
-              yield decodeStreamEvent(data);
-            } catch (e) {
-              console.warn("SSE 解析失败:", data, e);
-            }
-          }
-        }
-      }
-    }
-  }
+  yield* consumeSSE(res);
 }

@@ -6,19 +6,16 @@ module.exports = {
   theme: {
     extend: {
       fontFamily: {
-        sans: ["Lora", "LXGW WenKai", "serif"],
-        mono: ["JetBrains Mono", "ui-monospace", "monospace"],
+        sans: ["Manrope", "Noto Serif SC", "sans-serif"],
+        mono: ["DM Mono", "ui-monospace", "monospace"],
       },
       colors: {
-        brand: {
-          50: "#ecfdf5",
-          100: "#d1fae5",
-          200: "#a7f3d0",
-          300: "#6ee7b7",
-          400: "#34d399",
-          500: "#10a37f",
-          600: "#059669",
-          700: "#047857",
+        workspace: {
+          canvas: "#eef0f0",
+          panel: "#f8f9f9",
+          ink: "#202328",
+          line: "#d9dddd",
+          blue: "#315bd7",
         },
       },
     },
