@@ -15,6 +15,7 @@ import {
   Wrench,
 } from "lucide-react";
 import {
+  confirmSessionTaskStream,
   createSession,
   downloadSessionContent,
   getSession,
@@ -42,6 +43,7 @@ export default function DocFlowWorkspace() {
   const [session, setSession] = useState<SessionDetail | null>(null);
   const [roundTask, setRoundTask] = useState<TaskEvent | null>(null);
   const [isSending, setIsSending] = useState(false);
+  const [isResolvingTask, setIsResolvingTask] = useState(false);
   const [loading, setLoading] = useState(true);
 
   const refreshSessions = async (preferredId?: string) => {
@@ -68,10 +70,12 @@ export default function DocFlowWorkspace() {
     if (!activeId) {
       setSession(null);
       setIsSending(false);
+      setIsResolvingTask(false);
       return;
     }
     setRoundTask(null);
     setIsSending(false);
+    setIsResolvingTask(false);
     refreshSession(activeId).catch(() => setSession(null));
   }, [activeId]);
 
@@ -110,6 +114,39 @@ export default function DocFlowWorkspace() {
     }
   };
 
+  const handleAmbiguityResolution = async (
+    taskId: string,
+    confirmed: boolean,
+    userInput: string,
+    onStreamText: (text: string) => void,
+    onToolEvent: (text: string) => void,
+  ) => {
+    if (!activeId) throw new Error("会话不存在，无法提交补充信息");
+    setIsResolvingTask(true);
+    let accumulated = "";
+    try {
+      for await (const event of confirmSessionTaskStream(activeId, taskId, confirmed, userInput)) {
+        if (event.type === "text") {
+          accumulated += event.payload.content;
+          onStreamText(accumulated);
+        } else if (event.type === "tool_call") {
+          onToolEvent(`调用工具：${event.payload.tools.join("、") || "未知工具"}`);
+        } else if (event.type === "tool_result") {
+          onToolEvent(`工具已返回：${event.payload.name || "未知工具"}`);
+        } else if (event.type === "task_event") {
+          setRoundTask(event.payload);
+        } else if (event.type === "done") {
+          await refreshSession(activeId, { restoreTask: false });
+          await refreshSessions(activeId);
+        } else if (event.type === "error") {
+          throw new Error(event.payload.error_detail);
+        }
+      }
+    } finally {
+      setIsResolvingTask(false);
+    }
+  };
+
   return (
     <main className="df-workspace-shell">
       <AppDock />
@@ -121,13 +158,15 @@ export default function DocFlowWorkspace() {
         onCreate={createNewSession}
       />
       <section className="df-main">
-        <WorkspaceHeader session={session} task={roundTask} isConversationActive={isSending} />
+        <WorkspaceHeader session={session} task={roundTask} isConversationActive={isSending || isResolvingTask} />
         <div className="df-workspace-grid">
           <ConversationPanel
             session={session}
             task={roundTask}
             onSend={handleSend}
+            onResolveAmbiguity={handleAmbiguityResolution}
             onSendingChange={setIsSending}
+            isResolvingTask={isResolvingTask}
           />
           <aside className="df-preview-pane">
             <QualityPanel />
@@ -217,7 +256,9 @@ export function ConversationPanel({
   session,
   task,
   onSend,
+  onResolveAmbiguity,
   onSendingChange,
+  isResolvingTask,
 }: {
   session: SessionDetail | null;
   task: TaskEvent | null;
@@ -226,7 +267,15 @@ export function ConversationPanel({
     onText: (text: string) => void,
     onToolEvent: (text: string) => void,
   ) => Promise<void>;
+  onResolveAmbiguity: (
+    taskId: string,
+    confirmed: boolean,
+    userInput: string,
+    onText: (text: string) => void,
+    onToolEvent: (text: string) => void,
+  ) => Promise<void>;
   onSendingChange: (isSending: boolean) => void;
+  isResolvingTask: boolean;
 }) {
   const [draft, setDraft] = useState("");
   const [streaming, setStreaming] = useState("");
@@ -245,7 +294,7 @@ export function ConversationPanel({
 
   const submit = async () => {
     const content = draft.trim();
-    if (!content || !session || sending) return;
+    if (!content || !session || sending || isResolvingTask) return;
     setDraft("");
     setStreaming("");
     setToolEvents([]);
@@ -290,7 +339,12 @@ export function ConversationPanel({
           {sending && !streaming ? <div className="df-tool-line"><LoaderCircle size={14} className="df-spin" />正在处理请求…</div> : null}
         </div>
         <TaskTrace task={task} />
-        <PlanCard task={task} />
+        <PlanCard
+          task={task}
+          onResolveAmbiguity={onResolveAmbiguity}
+          onText={setStreaming}
+          onToolEvent={(event) => setToolEvents((items) => [...items, event])}
+        />
         {error ? <p className="df-error">{error}</p> : null}
       </div>
       <Composer
@@ -299,7 +353,7 @@ export function ConversationPanel({
         onSubmit={submit}
         onCompositionChange={(value) => { composing.current = value; }}
         isComposing={() => composing.current}
-        disabled={sending}
+        disabled={sending || isResolvingTask}
       />
     </section>
   );
@@ -318,8 +372,35 @@ export function TaskTrace({ task }: { task: TaskEvent | null }) {
   );
 }
 
-export function PlanCard({ task }: { task: TaskEvent | null }) {
+export function PlanCard({
+  task,
+  onResolveAmbiguity,
+  onText,
+  onToolEvent,
+}: {
+  task: TaskEvent | null;
+  onResolveAmbiguity: (
+    taskId: string,
+    confirmed: boolean,
+    userInput: string,
+    onText: (text: string) => void,
+    onToolEvent: (text: string) => void,
+  ) => Promise<void>;
+  onText: (text: string) => void;
+  onToolEvent: (text: string) => void;
+}) {
   if (!task) return null;
+  if (task.confirmation_request?.kind === "ambiguity_resolution") {
+    return (
+      <ClarificationCard
+        key={task.confirmation_request.request_id}
+        task={task}
+        onResolve={onResolveAmbiguity}
+        onText={onText}
+        onToolEvent={onToolEvent}
+      />
+    );
+  }
   const waitingForConfirmation = Boolean(task.confirmation_request);
   return (
     <section className="df-plan-card">
@@ -330,6 +411,71 @@ export function PlanCard({ task }: { task: TaskEvent | null }) {
           ? "确认、澄清与执行交互将在后续里程碑接入；当前显示真实任务状态。"
           : "任务状态将随服务端事件持续更新。"}
       </p>
+    </section>
+  );
+}
+
+export function ClarificationCard({
+  task,
+  onResolve,
+  onText,
+  onToolEvent,
+}: {
+  task: TaskEvent;
+  onResolve: (
+    taskId: string,
+    confirmed: boolean,
+    userInput: string,
+    onText: (text: string) => void,
+    onToolEvent: (text: string) => void,
+  ) => Promise<void>;
+  onText: (text: string) => void;
+  onToolEvent: (text: string) => void;
+}) {
+  const request = task.confirmation_request;
+  const [input, setInput] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState("");
+  const ambiguities = Array.isArray(request?.details.ambiguities)
+    ? request.details.ambiguities.filter((item): item is string => typeof item === "string")
+    : [];
+
+  useEffect(() => {
+    setInput("");
+    setSubmitting(false);
+    setError("");
+  }, [request?.request_id]);
+
+  if (!request || request.kind !== "ambiguity_resolution") return null;
+  if (submitting) {
+    return <p className="df-clarification-pending"><LoaderCircle size={14} className="df-spin" />正在恢复任务…</p>;
+  }
+
+  const resolve = async (confirmed: boolean) => {
+    if (confirmed && !input.trim()) {
+      setError("请先补充必要信息，再继续任务。");
+      return;
+    }
+    setSubmitting(true);
+    setError("");
+    try {
+      await onResolve(task.task_id, confirmed, confirmed ? input.trim() : "", onText, onToolEvent);
+    } catch (reason) {
+      setSubmitting(false);
+      setError(reason instanceof Error ? reason.message : "提交补充信息失败");
+    }
+  };
+
+  return (
+    <section className="df-clarification-card" aria-live="polite">
+      <div><small>需要你的补充</small><strong>{request.message}</strong></div>
+      {ambiguities.length ? <ul>{ambiguities.map((issue, index) => <li key={`${issue}-${index}`}>{issue}</li>)}</ul> : null}
+      <textarea value={input} onChange={(event) => setInput(event.target.value)} placeholder="请补充以上信息" />
+      <div className="df-clarification-actions">
+        <button type="button" onClick={() => void resolve(true)} disabled={!input.trim()}>提供补充</button>
+        <button type="button" className="is-secondary" onClick={() => void resolve(false)}>放弃任务</button>
+      </div>
+      {error ? <p className="df-error">{error}</p> : null}
     </section>
   );
 }
